@@ -8,7 +8,7 @@
  */
 
 import { contextService } from '../services/context.service';
-import { llmService, MemoryStreamAssembly } from '../services/llm.service';
+import { llmService, MemoryStreamAssembly, isDialogTaggingEnabled } from '../services/llm.service';
 import { assemblePrompt, AssembledPrompt } from './assembly';
 import { ComposerResult, composeMemory } from './composer';
 import { memoryEventsHub } from './events';
@@ -85,6 +85,7 @@ export async function prepareMemoryTurn(
     userMessage,
     contextLimit,
     settings,
+    includeFormattingInstruction: isDialogTaggingEnabled(userId),
   });
 
   const plan = memoryPlans.create({

@@ -27,6 +27,15 @@ export interface AssemblyInput {
   contextLimit: number;
   settings: MemorySettings;
   reserveTokens?: number;
+  /**
+   * Добавлять ли в статичную часть инструкцию форматирования тегами
+   * (<speech>/<narration>/<monologue>). Должно совпадать с пользовательской
+   * настройкой `dialog_tagging_enabled`: иначе выключенный переключатель в UI
+   * продолжает порождать теги (режим «Память» собирает промпт сам и раньше
+   * добавлял инструкцию безусловно). По умолчанию true - golden-тест собирается
+   * при включённых тегах.
+   */
+  includeFormattingInstruction?: boolean;
 }
 
 export interface AssembledPrompt {
@@ -218,7 +227,10 @@ export function assemblePrompt(input: AssemblyInput): AssembledPrompt {
   const settings = input.settings;
 
   const seedTokens = estimateTokens(input.seedText);
-  const staticBase = `${input.seedText}\n\n${LLM_FORMATTING_INSTRUCTION.trim()}\n\n${STATIC_DYNAMIC_BOUNDARY}`;
+  const includeFormatting = input.includeFormattingInstruction ?? true;
+  const staticBase = includeFormatting
+    ? `${input.seedText}\n\n${LLM_FORMATTING_INSTRUCTION.trim()}\n\n${STATIC_DYNAMIC_BOUNDARY}`
+    : `${input.seedText}\n\n${STATIC_DYNAMIC_BOUNDARY}`;
   const staticTokens = estimateTokens(staticBase);
 
   const fitted = fitWindow(input.window, settings);

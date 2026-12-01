@@ -43,7 +43,7 @@ function escapeXml(text: string): string {
  * Проверяет, включена ли генерация тегов подсветки диалогов для пользователя.
  * По умолчанию возвращает true (теги включены).
  */
-function isDialogTaggingEnabled(userId: number): boolean {
+export function isDialogTaggingEnabled(userId: number): boolean {
   try {
     const setting = db.prepare('SELECT value FROM settings WHERE user_id = ? AND key = ?').get(userId, 'dialog_tagging_enabled');
     // По умолчанию true — если настройки нет, теги генерируются
