@@ -51,11 +51,14 @@ const ENTITY_SCAN_LIMIT = 4000;
  * символов: русское окончание обычно один-два символа, а на словах короче
  * четырёх такой тест начинает склеивать несвязанное.
  */
-const stemCompatible = (a: string, b: string): boolean => {
+export const stemCompatible = (a: string, b: string): boolean => {
   if (a === b) return true;
   const shortest = Math.min(a.length, b.length);
-  if (shortest < 4) return false;
-  const prefix = Math.max(3, shortest - 1);
+  if (shortest < 3) return false;
+  // Для трёхбуквенных слов («лес»/«лесу») префикс вынужденно короткий: само
+  // сравнение защищено тем, что применяется только к совпадению всех слов
+  // имени сразу, а одиночные имена resolvятся точным токеном.
+  const prefix = shortest === 3 ? 2 : Math.max(3, shortest - 1);
   return a.slice(0, prefix) === b.slice(0, prefix);
 };
 

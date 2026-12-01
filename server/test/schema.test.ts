@@ -138,7 +138,11 @@ test('каскад по чату: удаление чата вычищает п�
     };
     assert.equal(left.count, 0, `${table}: остались строки удалённого чата`);
   }
-  const refs = db.prepare('SELECT COUNT(*) AS count FROM memory_fact_refs').get() as { count: number };
+  // Счёт по всей таблице ловил бы строки других тестовых файлов (они делят
+  // одну базу), поэтому проверяется именно привязка удалённого факта.
+  const refs = db.prepare('SELECT COUNT(*) AS count FROM memory_fact_refs WHERE fact_id = ?').get(fact.id) as {
+    count: number;
+  };
   assert.equal(refs.count, 0, 'memory_fact_refs не привязан к чату и пережил его');
 });
 

@@ -7,6 +7,11 @@
 # Раннер - встроенный в Node 20 (node --test) поверх ts-node: jest в зависимостях
 # нет, а добавление npm-зависимости - решение человека (см. plans/memory-mode-log.md).
 #
+# --test-concurrency=1: файлы тестов делят одну базу в ./test/.run, поэтому
+# идут последовательно - иначе два процесса пишут в один файл одновременно.
+# Тестам нельзя иметь глобальных подсчётов по таблицам: только в границах своего
+# чата/факта.
+#
 # Тесты поднимают config/database, то есть открывают ./hometavern.db в текущем
 # каталоге. Поэтому бег они ведут в отдельном каталоге с пустой базой: боевая
 # база не должна ни читать, ни писать от тестов. Повторный запуск проверяет
@@ -33,4 +38,4 @@ mkdir -p "${RUN_DIR}"
 cd "${RUN_DIR}"
 TS_NODE_PROJECT="${SERVER_DIR}/tsconfig.json" exec node \
   --require "${SERVER_DIR}/node_modules/ts-node/register/transpile-only.js" \
-  --test "${SERVER_DIR}"/test/*.test.ts "$@"
+  --test-concurrency=1 --test "${SERVER_DIR}"/test/*.test.ts "$@"
