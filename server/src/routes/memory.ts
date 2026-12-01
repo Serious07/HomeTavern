@@ -23,7 +23,6 @@ import {
   memoryPlans,
   memorySeeds,
 } from '../memory/repository';
-import { buildSeed } from '../memory/seed';
 import { describeMemorySettings, getMemorySettings, memoryEnabled, setMemorySetting } from '../memory/settings';
 
 const router = Router();
@@ -115,33 +114,26 @@ router.put('/mode/:chatId', authenticate, (req: AuthenticatedRequest, res: Respo
   res.json({ chatId: access.chatId, contextMode: mode });
 });
 
-router.post('/seed/:chatId', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+router.post('/seed/:chatId', authenticate, (req: AuthenticatedRequest, res: Response) => {
   const access = ownChat(req, res, req.params.chatId);
   if (!access) return;
 
-  try {
-    const callLlm = req.body?.callLlm !== false;
-    memoryEventsHub.emit(access.chatId, 'phase', { phase: 'seed', detail: callLlm ? 'собираю сид' : 'пересборка без модели' });
-    const draft = await buildSeed(access.chatId, access.userId, { callLlm });
-    memoryEventsHub.emit(access.chatId, 'seed.updated', {
-      seedId: draft.seed.id,
-      entities: draft.entitiesTotal,
-      parseOk: draft.parseOk,
-    });
-    res.json({
-      seedId: draft.seed.id,
-      version: draft.seed.version,
-      status: draft.seed.status,
-      entitiesCreated: draft.entitiesCreated,
-      entitiesTotal: draft.entitiesTotal,
-      parseOk: draft.parseOk,
-      rejectedLines: draft.rejectedLines.slice(0, 20),
-      elapsedMs: draft.elapsedMs,
-      usage: draft.usage,
-    });
-  } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
-  }
+  // Посев уходит в очередь, а не выполняется в этом запросе: генерация сида -
+  // это вызов модели, и клиент должен видеть его токены в ленте, а не ждать
+  // HTTP-ответ. autoLock=true закрепляет сид сразу (используется при создании
+  // память-чата), иначе остаётся черновик на ревью.
+  const callLlm = req.body?.callLlm !== false;
+  const autoLock = req.body?.autoLock === true;
+  const job = memoryJobs.enqueue({
+    chatId: access.chatId,
+    userId: access.userId,
+    kind: 'reseed',
+    payload: { callLlm, autoLock },
+    dedupe: true,
+  });
+  memoryEventsHub.emit(access.chatId, 'phase', { phase: 'seed', detail: 'сид поставлен в очередь' });
+
+  res.status(202).json({ queued: Boolean(job), jobId: job?.id ?? null, autoLock });
 });
 
 router.get('/seed/:chatId/preview', authenticate, (req: AuthenticatedRequest, res: Response) => {

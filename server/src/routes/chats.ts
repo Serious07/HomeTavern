@@ -671,7 +671,7 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
         chatId: chat.id,
         userId,
         kind: 'reseed',
-        payload: { callLlm: true },
+        payload: { callLlm: true, autoLock: true },
         dedupe: true,
       });
     }

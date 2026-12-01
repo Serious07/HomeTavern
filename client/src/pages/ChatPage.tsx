@@ -16,6 +16,7 @@ import MobileMessageInputModal from '../components/chat/MobileMessageInputModal'
 import QuickReplyModal from '../components/chat/QuickReplyModal';
 import ContextStatsDisplay from '../components/chat/ContextStatsDisplay';
 import MemoryPanel from '../components/chat/MemoryPanel';
+import { useMemoryWorker } from '../hooks/useMemoryWorker';
 import { useContextStats } from '../hooks/useContextStats';
 import { useCompression } from '../hooks/useCompression';
 import { EditBlockModal } from '../components/chat/EditBlockModal';
@@ -223,6 +224,10 @@ const ChatPage: React.FC = () => {
     currentChatId,
     { enabled: !!currentChatId }
   );
+  
+  // Наблюдатель за фоновым воркером режима «Память»: токены, занятость, готовность.
+  const isMemoryChat = currentChat?.context_mode === 'memory';
+  const memoryWorker = useMemoryWorker(currentChatId, isMemoryChat);
   
   // Compression hooks
   const {
@@ -504,7 +509,7 @@ const ChatPage: React.FC = () => {
   
   const handleSendMessage = useCallback(async () => {
     const messageToSend = currentInputRef.current.trim();
-    if (!messageToSend || !chatId || isSending || isStreaming) return;
+    if (!messageToSend || !chatId || isSending || isStreaming || memoryWorker.blockSend) return;
     
     // «След» для диагностики крахов: размер отправки и идентификатор чата.
     diagLog('send', `chat=${chatId} len=${messageToSend.length}`);
@@ -543,7 +548,7 @@ const ChatPage: React.FC = () => {
       console.error('Error sending message:', err);
       setIsSending(false);
     }
-  }, [chatId, isSending, isStreaming, fetchMessages, syncContextStats, translationEnabled, translationProvider]);
+  }, [chatId, isSending, isStreaming, memoryWorker.blockSend, fetchMessages, syncContextStats, translationEnabled, translationProvider]);
 
   // Callback для ChatInputArea
   const handleInputChanged = useCallback((value: string) => {
@@ -1695,6 +1700,33 @@ const ChatPage: React.FC = () => {
           )}
         </div>
 
+        {/* Панель фонового воркера памяти: фаза + хвост токенов LLM (§14). */}
+        {isMemoryChat && (memoryWorker.busy || memoryWorker.tail || memoryWorker.error) && (
+          <div className="shrink-0 border-t border-gray-700 bg-gray-800/50 px-4 py-2">
+            <div className="flex items-center gap-2">
+              {memoryWorker.busy ? (
+                <svg className="animate-spin h-4 w-4 text-emerald-400" viewBox="0 0 24 24" fill="none">
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.4 0 0 5.4 0 12h4z" />
+                </svg>
+              ) : (
+                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+              )}
+              <span className="text-sm text-emerald-300">
+                {memoryWorker.error ?? (memoryWorker.busy ? (memoryWorker.phase ?? 'память обновляется…') : 'память обновлена')}
+              </span>
+            </div>
+            {(memoryWorker.busy || memoryWorker.tail) && memoryWorker.tail && (
+              <div className="mt-1 max-h-16 overflow-hidden text-xs text-gray-400 font-mono whitespace-pre-wrap break-words">
+                {memoryWorker.tail}
+              </div>
+            )}
+            {memoryWorker.busy && (
+              <div className="mt-0.5 text-xs text-gray-500">Отправка станет доступна, когда память закончит.</div>
+            )}
+          </div>
+        )}
+
         {/* Message input - изолированный компонент с useTransition */}
         <div className={`shrink-0 border-t border-gray-700 p-4 chat-footer ${
           showHeaderFooter ? 'flex' : 'hidden'
@@ -1704,8 +1736,12 @@ const ChatPage: React.FC = () => {
             onChange={handleInputChanged}
             onSend={handleSendMessage}
             onSendEmpty={handleOpenQuickReplyModal}
-            disabled={isSending || isStreaming || !currentChat}
-            placeholder="Введите сообщение..."
+            disabled={isSending || isStreaming || !currentChat || memoryWorker.blockSend}
+            placeholder={
+              isMemoryChat && memoryWorker.blockSend
+                ? 'Память готовит мир — отправьте позже'
+                : 'Введите сообщение...'
+            }
             showMobileModal={true}
             onOpenMobileModal={handleOpenMobileInputModal}
             autoFocus={inputAutoFocus}

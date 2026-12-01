@@ -13,7 +13,9 @@ export type MemoryEventType =
   | 'job.failed'
   | 'job.paused'
   | 'seed.updated'
+  | 'seed.locked'
   | 'memory.updated'
+  | 'token'
   | 'phase';
 
 export interface MemoryEvent {

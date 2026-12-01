@@ -1,0 +1,132 @@
+/**
+ * useMemoryWorker - живой наблюдатель за фоновым воркером режима «Память».
+ *
+ * Даёт три вещи, которых не хватало в UX (§14, отзыв пользователя):
+ * - tail: последние токены модели («бегущая строка») пока строится сид или
+ *   идёт извлечение - чтобы было видно, что LLM работает, а не зависло;
+ * - busy/ready: можно ли отправлять сообщение (нельзя, пока идёт задача памяти
+ *   или сид не зафиксирован);
+ * - phase: короткая подпись текущей стадии («сею мир», «извлекаю…»).
+ *
+ * Источник busy - опрос состояния (счётчики задач на чат), потому что после
+ * переподключения SSE по кольцевому буферу нельзя честно вывести «в работе».
+ * SSE даёт только токен-хвост, живую фазу и сигнал немедленно переспросить
+ * состояние по завершении задачи.
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { memoryApi } from '../services/api';
+import { MemoryState } from '../types';
+
+const TAIL_LIMIT = 600;
+
+const KIND_LABEL: Record<string, string> = {
+  reseed: 'сею мир',
+  backfill: 'читаю историю в память',
+  extract: 'извлекаю из последних реплик',
+  project: 'пересобираю состояние',
+  brief: 'обновляю бриф',
+};
+
+export interface UseMemoryWorkerReturn {
+  enabled: boolean;
+  state: MemoryState | null;
+  loaded: boolean;
+  busy: boolean;
+  ready: boolean;
+  phase: string | null;
+  tail: string;
+  /** Нельзя отправлять сообщение: память занята или сид не зафиксирован. */
+  blockSend: boolean;
+  error: string | null;
+  refresh: () => Promise<void>;
+}
+
+export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMemoryWorkerReturn {
+  const [state, setState] = useState<MemoryState | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [phase, setPhase] = useState<string | null>(null);
+  const [tail, setTail] = useState('');
+  const [liveBusy, setLiveBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const tailRef = useRef('');
+
+  const refresh = useCallback(async () => {
+    if (!chatId || !enabled) return;
+    try {
+      const response = await memoryApi.state(chatId);
+      setState(response.data);
+      setError(null);
+    } catch (err: any) {
+      setError(err.response?.data?.error || 'память недоступна');
+    } finally {
+      setLoaded(true);
+    }
+  }, [chatId, enabled]);
+
+  // Опрос состояния: авторитетный busy/ready + подстраховка, если SSE упал.
+  useEffect(() => {
+    if (!chatId || !enabled) {
+      setState(null);
+      setLoaded(false);
+      return;
+    }
+    refresh();
+    const timer = setInterval(refresh, 3000);
+    return () => clearInterval(timer);
+  }, [chatId, enabled, refresh]);
+
+  // Лента процессов: токены + живая фаза + мгновенный переспрос по финалу задачи.
+  useEffect(() => {
+    if (!chatId || !enabled) return;
+
+    tailRef.current = '';
+    setTail('');
+    setPhase(null);
+    setLiveBusy(false);
+
+    const source = new EventSource(memoryApi.streamUrl(chatId));
+
+    source.addEventListener('memory', (event: MessageEvent) => {
+      let evt: { type: string; payload: any };
+      try {
+        evt = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      const { type, payload } = evt;
+
+      if (type === 'token') {
+        tailRef.current = (tailRef.current + (payload?.text ?? '')).slice(-TAIL_LIMIT);
+        setTail(tailRef.current);
+        setLiveBusy(true);
+      } else if (type === 'job.started') {
+        tailRef.current = '';
+        setTail('');
+        setPhase(KIND_LABEL[payload?.kind] ?? payload?.kind ?? 'работает');
+        setLiveBusy(true);
+      } else if (type === 'phase') {
+        setPhase(payload?.detail ?? payload?.phase ?? 'работает');
+      } else if (type === 'job.done' || type === 'job.failed' || type === 'job.paused') {
+        setLiveBusy(false);
+        void refresh();
+      } else if (type === 'seed.updated' || type === 'seed.locked' || type === 'memory.updated') {
+        void refresh();
+      }
+    });
+
+    source.addEventListener('error', () => {
+      // EventSource сам переподключается; живую занятость на это время снимает опрос.
+      setLiveBusy(false);
+    });
+
+    return () => source.close();
+  }, [chatId, enabled, refresh]);
+
+  const ready = Boolean(state?.ready);
+  const stateBusy = (state?.counts.jobs.running ?? 0) > 0 || (state?.queue.running ?? 0) > 0;
+  const busy = enabled && (liveBusy || stateBusy);
+  const blockSend = enabled && (busy || !ready);
+
+  return { enabled, state, loaded, busy, ready, phase, tail, blockSend, error, refresh };
+}

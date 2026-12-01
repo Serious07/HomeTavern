@@ -14,9 +14,37 @@
 import { llmService } from '../services/llm.service';
 import { memoryEventsHub } from './events';
 import { backfillChat, extractNextBatch } from './extract';
-import { MemoryJob, memoryJobs } from './repository';
+import { MemoryJob, memoryJobs, memorySeeds } from './repository';
 import { refreshProjection } from './resolver';
 import { memoryEnabled, maxConcurrentJobs } from './settings';
+
+/**
+ * Пакетный стрим токенов фоновой задачи в SSE (§14). Отдавать модель токен за
+ * токеном нельзя: на длинном бэкфилле это тысячи событий. Копим в буфер и
+ * сливаем по порогу длины или по таймеру; по завершении - обязательный дослив.
+ * UI рисует по этому хвост «бегущую строку», чтобы было видно: LLM работает.
+ */
+function createTokenPump(chatId: number, source: 'seed' | 'extract' | 'backfill') {
+  let buffer = '';
+  const flush = () => {
+    if (!buffer) return;
+    const text = buffer;
+    buffer = '';
+    memoryEventsHub.emit(chatId, 'token', { source, text });
+  };
+  const timer = setInterval(flush, 200);
+  if (typeof timer.unref === 'function') timer.unref();
+  return {
+    onToken: (token: string) => {
+      buffer += token;
+      if (buffer.length >= 120) flush();
+    },
+    done: () => {
+      clearInterval(timer);
+      flush();
+    },
+  };
+}
 
 export interface QueueStatus {
   running: number;
@@ -121,7 +149,13 @@ class MemoryQueue {
 
     switch (job.kind) {
       case 'extract': {
-        const outcome = await extractNextBatch(job.chat_id, job.user_id);
+        const pump = createTokenPump(job.chat_id, 'extract');
+        let outcome;
+        try {
+          outcome = await extractNextBatch(job.chat_id, job.user_id, { onToken: pump.onToken });
+        } finally {
+          pump.done();
+        }
         memoryEventsHub.emit(job.chat_id, 'memory.updated', {
           facts: outcome.factsAppended,
           entities: outcome.entitiesCreated,
@@ -136,22 +170,27 @@ class MemoryQueue {
       }
 
       case 'backfill': {
-        const progress = await backfillChat(job.chat_id, job.user_id, {
-          recentFirst: payload.recentFirst ?? 50,
-          maxBatches: payload.maxBatches ?? 500,
-          budgetMs: payload.budgetMs ?? 30 * 60_000,
-          shouldStop: () => llmService.isGenerating(job.chat_id),
-          onProgress: (current) => {
-            memoryJobs.setCheckpoint(job.id, { batches: current.batches, processedMessages: current.processedMessages });
-            memoryEventsHub.emit(job.chat_id, 'job.progress', {
-              jobId: job.id,
-              batches: current.batches,
-              messages: current.processedMessages,
-              facts: current.factsAppended,
-            });
-          },
-        });
-        return { ...progress };
+        const pump = createTokenPump(job.chat_id, 'backfill');
+        try {
+          const progress = await backfillChat(job.chat_id, job.user_id, {
+            recentFirst: payload.recentFirst ?? 50,
+            maxBatches: payload.maxBatches ?? 500,
+            budgetMs: payload.budgetMs ?? 30 * 60_000,
+            shouldStop: () => llmService.isGenerating(job.chat_id),
+            onProgress: (current) => {
+              memoryJobs.setCheckpoint(job.id, { batches: current.batches, processedMessages: current.processedMessages });
+              memoryEventsHub.emit(job.chat_id, 'job.progress', {
+                jobId: job.id,
+                batches: current.batches,
+                messages: current.processedMessages,
+                facts: current.factsAppended,
+              });
+            },
+          });
+          return { ...progress };
+        } finally {
+          pump.done();
+        }
       }
 
       case 'project': {
@@ -163,9 +202,33 @@ class MemoryQueue {
 
       case 'reseed': {
         const { buildSeed } = await import('./seed');
-        const draft = await buildSeed(job.chat_id, job.user_id, { callLlm: payload.callLlm ?? true });
+        const pump = createTokenPump(job.chat_id, 'seed');
+        let draft;
+        try {
+          draft = await buildSeed(job.chat_id, job.user_id, {
+            callLlm: payload.callLlm ?? true,
+            onToken: pump.onToken,
+          });
+        } finally {
+          pump.done();
+        }
         memoryEventsHub.emit(job.chat_id, 'seed.updated', { seedId: draft.seed.id, entities: draft.entitiesTotal });
-        return { seedId: draft.seed.id, entities: draft.entitiesTotal, parseOk: draft.parseOk };
+
+        // Авто-фиксация: при создании память-чата сид собирается и закрепляется
+        // сам, чтобы чат стал готовым без ручных кликов. Ручной посев (без
+        // autoLock) оставляет черновик на ревью.
+        if (payload.autoLock) {
+          memorySeeds.lock(draft.seed.id);
+          memoryEventsHub.emit(job.chat_id, 'seed.locked', { seedId: draft.seed.id });
+          memoryJobs.enqueue({
+            chatId: job.chat_id,
+            userId: job.user_id,
+            kind: 'backfill',
+            payload: { recentFirst: payload.recentFirst ?? 60 },
+            dedupe: true,
+          });
+        }
+        return { seedId: draft.seed.id, entities: draft.entitiesTotal, parseOk: draft.parseOk, locked: Boolean(payload.autoLock) };
       }
 
       case 'brief':
