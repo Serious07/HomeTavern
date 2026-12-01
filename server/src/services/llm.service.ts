@@ -1583,6 +1583,29 @@ export class LLMService {
    }
 
   /**
+    * Идёт ли сейчас генерация.
+    *
+    * Нужно фоновым задачам (извлечение памяти, бриф, пересид): у модели один
+    * слот, и фоновый вызов во время ответа пользователя крадёт у ответа время.
+    * Без chatId — «занято ли вообще», с chatId — занят ли конкретный чат.
+    * Картограмма живёт в этом процессе: чат помечен занятым на время хода в
+    * routes/chats.ts и снимается в finally.
+    */
+   isGenerating(chatId?: number): boolean {
+     if (chatId === undefined) {
+       return this.activeAbortControllers.size > 0;
+     }
+     return this.activeAbortControllers.has(chatId);
+   }
+
+  /**
+    * Список чатов, в которых прямо сейчас идёт генерация.
+    */
+   getActiveGenerationChatIds(): number[] {
+     return Array.from(this.activeAbortControllers.keys());
+   }
+
+  /**
     * Установка AbortController для чата
     */
    setAbortController(chatId: number, controller: AbortController | null): void {
