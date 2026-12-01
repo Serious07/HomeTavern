@@ -1,0 +1,410 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import db from '../src/config/database';
+import {
+  memoryEntities,
+  memoryEvents,
+  memoryFacts,
+  memoryJobs,
+  memoryLinks,
+  memoryPlans,
+  memorySeeds,
+} from '../src/memory/repository';
+import { buildNameDictionary, projectEntity, refreshProjection, resolveEntityName } from '../src/memory/resolver';
+
+/**
+ * Контур A: репозитории и разрешение сущностей. Это та часть режима, где ошибка
+ * не видна в интерфейсе, но через месяц даёт склеенные биографии NPC или факт,
+ * переписавший историю (§8.1.2, §8.2).
+ */
+
+const owner = db
+  .prepare(`INSERT INTO users (username, email, password_hash) VALUES ('repo-test', 'r@t.local', 'x') RETURNING id`)
+  .get() as { id: number };
+const persona = db
+  .prepare('INSERT INTO characters (user_id, name) VALUES (?, ?) RETURNING id')
+  .get(owner.id, 'Персонаж репозитория') as { id: number };
+
+let chatCounter = 0;
+function newChat(title = 'repo-chat'): number {
+  chatCounter += 1;
+  const row = db
+    .prepare('INSERT INTO chats (user_id, character_id, title, context_mode) VALUES (?, ?, ?, ?) RETURNING id')
+    .get(owner.id, persona.id, `${title} ${chatCounter}`, 'memory') as { id: number };
+  return row.id;
+}
+
+test('сущность заводится один раз, повторный upsert дописывает алиасы и двигает last_seen', () => {
+  const chatId = newChat();
+
+  const first = memoryEntities.upsert({
+    chatId,
+    kind: 'npc',
+    name: 'Марта Ветров',
+    aliases: ['ведьма'],
+    brief: 'странница',
+    firstSeenMessageId: 100,
+    lastSeenMessageId: 120,
+  });
+  const second = memoryEntities.upsert({
+    chatId,
+    kind: 'npc',
+    name: 'марта ветров',
+    aliases: ['девушка у костра'],
+    lastSeenMessageId: 140,
+  });
+
+  assert.equal(first.created, true);
+  assert.equal(second.created, false, 'нормализация не должна заводить вторую запись');
+  assert.equal(second.entity.id, first.entity.id);
+  assert.deepEqual(second.entity.aliases.sort(), ['девушка у костра', 'ведьма'].sort());
+  assert.equal(second.entity.last_seen_message_id, 140);
+  assert.equal(second.entity.first_seen_message_id, 100, 'первое появление не сдвигается');
+});
+
+test('разрешение имён: точное, по алиасу, по единственному первому слову', () => {
+  const chatId = newChat();
+  memoryEntities.upsert({ chatId, kind: 'npc', name: 'Марта Ветров', aliases: ['ведьма'] });
+  memoryEntities.upsert({ chatId, kind: 'npc', name: 'Кром Молот', aliases: ['кузнец'] });
+
+  const reordered = resolveEntityName(chatId, 'Ветров Марта', 'npc');
+  assert.ok(reordered.status === 'resolved' && reordered.how === 'stem', 'перестановка слов - то же лицо');
+  assert.equal(reordered.status === 'resolved' ? reordered.entity.name : '', 'Марта Ветров');
+
+  const alias = resolveEntityName(chatId, 'ведьма');
+  assert.equal(alias.status, 'resolved');
+  assert.equal(alias.status === 'resolved' ? alias.entity.name : '', 'Марта Ветров');
+  assert.equal(alias.status === 'resolved' ? alias.how : '', 'alias');
+
+  const prefix = resolveEntityName(chatId, 'марта');
+  assert.equal(prefix.status, 'resolved', 'единственный кандидат по первому слову берётся');
+  assert.equal(prefix.status === 'resolved' ? prefix.entity.name : '', 'Марта Ветров');
+
+  const fresh = resolveEntityName(chatId, 'Капитан Рыж');
+  assert.equal(fresh.status, 'new');
+});
+
+test('разрешение по основе слова: падежные окончания не плодят дублей', () => {
+  const chatId = newChat();
+  memoryEntities.upsert({ chatId, kind: 'npc', name: 'брат Галеф' });
+
+  for (const variant of ['брата Галефа', 'брату Галеф', 'Брат Галефа']) {
+    const resolved = resolveEntityName(chatId, variant, 'npc');
+    assert.equal(resolved.status === 'resolved' ? resolved.entity.name : resolved.status, 'брат Галеф', variant);
+  }
+});
+
+test('разрешение не угадывает: два кандидата - ambiguous, факт не цепляется', () => {
+  const chatId = newChat();
+  memoryEntities.upsert({ chatId, kind: 'npc', name: 'Тень Восточная' });
+  memoryEntities.upsert({ chatId, kind: 'npc', name: 'Тень Западная' });
+
+  const ambiguous = resolveEntityName(chatId, 'тень');
+  assert.equal(ambiguous.status, 'ambiguous');
+  assert.equal(ambiguous.status === 'ambiguous' ? ambiguous.candidates.length : 0, 2);
+});
+
+test('лента фактов: обновление state перекрывает, а не переписывает (§8.1.2)', () => {
+  const chatId = newChat();
+  const { entity } = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Исольд' });
+
+  const before = memoryFacts.append({
+    chatId,
+    entityId: entity.id,
+    kind: 'state',
+    text: 'лечит ожог без спросу',
+    messageIds: [10, 11],
+  });
+  const after = memoryFacts.append({
+    chatId,
+    entityId: entity.id,
+    kind: 'state',
+    text: 'лечит ожог только за медальон',
+    messageIds: [40],
+  });
+
+  assert.equal(before.supersededFactId, null);
+  assert.equal(after.supersededFactId, before.fact.id);
+
+  const old = memoryFacts.byId(before.fact.id)!;
+  assert.equal(old.status, 'superseded', 'старый факт обязан остаться в базе');
+  assert.equal(old.text, 'лечит ожог без спросу', 'текст исторической строки не меняется');
+  assert.equal(after.fact.supersedes_fact_id, before.fact.id);
+
+  const active = memoryFacts.forEntity(entity.id);
+  assert.equal(active.length, 1);
+  assert.equal(active[0].text, 'лечит ожог только за медальон');
+
+  const history = memoryFacts.forEntity(entity.id, { includeSuperseded: true });
+  assert.equal(history.length, 2);
+});
+
+test('обратный индекс факт↔сообщение: инвалидация по правке находит все факты', () => {
+  const chatId = newChat();
+  const { entity } = memoryEntities.upsert({ chatId, kind: 'item', name: 'медальон без имени' });
+
+  const a = memoryFacts.append({ chatId, entityId: entity.id, kind: 'possession', text: 'у ГГ', messageIds: [7, 8] });
+  const b = memoryFacts.append({ chatId, entityId: entity.id, kind: 'trait', text: 'на обороте стёрто имя', messageIds: [9] });
+
+  assert.deepEqual(
+    memoryFacts.forMessage(8).map((fact) => fact.id).sort((x, y) => x - y),
+    [a.fact.id]
+  );
+
+  const retracted = memoryFacts.retractForMessage(9);
+  assert.equal(retracted, 1);
+  assert.equal(memoryFacts.byId(b.fact.id)!.status, 'retracted');
+  assert.notEqual(memoryFacts.byId(b.fact.id)!.text, null, 'ретракт не стирает текст');
+});
+
+test('привязки фактов переживают удаление чата каскадом, висячих ссылок нет', () => {
+  const chatId = newChat();
+  const { entity } = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Лира Пепел' });
+  const fact = memoryFacts.append({ chatId, entityId: entity.id, kind: 'goal', text: 'молчать', messageIds: [3] });
+
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM memory_fact_refs WHERE fact_id = ?').get(fact.fact.id).c, 1);
+
+  db.prepare('DELETE FROM chats WHERE id = ?').run(chatId);
+
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM memory_fact_refs WHERE fact_id = ?').get(fact.fact.id).c, 0);
+});
+
+test('связи: видны в обе стороны и различают направление', () => {
+  const chatId = newChat();
+  const marfa = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Марта Ветров' }).entity;
+  const crome = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Кром Молот' }).entity;
+
+  memoryLinks.add({
+    chatId,
+    fromEntityId: marfa.id,
+    toEntityId: crome.id,
+    kind: 'betrayed',
+    asOfMessageId: 500,
+    messageIds: [500],
+  });
+
+  const fromMarfa = memoryLinks.forEntity(marfa.id);
+  const fromCrome = memoryLinks.forEntity(crome.id);
+
+  assert.equal(fromMarfa.length, 1);
+  assert.equal(fromMarfa[0].direction, 'out');
+  assert.equal(fromCrome.length, 1);
+  assert.equal(fromCrome[0].direction, 'in');
+});
+
+test('событие заводится сущностью kind=event с клеем причинности и фактом-ссылкой', () => {
+  const chatId = newChat();
+  const marfa = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Марта Ветров' }).entity;
+
+  const created = memoryEvents.add({
+    chatId,
+    title: 'Предательство у башни',
+    whenLabel: 'ночь 4',
+    leadUp: 'сделка у весов',
+    outcome: 'Кром узнал правду',
+    participantIds: [marfa.id],
+    asOfMessageId: 600,
+    messageIds: [599, 600],
+  });
+
+  const event = memoryEntities.byId(created.entityId)!;
+  assert.equal(event.kind, 'event');
+
+  const timeline = memoryEvents.timeline(chatId);
+  assert.equal(timeline.length, 1);
+  assert.equal(timeline[0].when_label, 'ночь 4');
+  assert.deepEqual(timeline[0].participants, [marfa.id]);
+
+  const facts = memoryFacts.forEntity(event.id);
+  assert.ok(facts.some((fact) => fact.kind === 'event_ref'), 'событие обязано иметь факт-ссылку');
+});
+
+test('разрешение сущностей: слияние обратимо и не оставляет активных следов', () => {
+  const chatId = newChat();
+  const primary = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Кром Молот' }).entity;
+  const duplicate = memoryEntities.upsert({ chatId, kind: 'npc', name: 'кузнец Кром' }).entity;
+  memoryFacts.append({ chatId, entityId: duplicate.id, kind: 'state', text: 'пьёт', messageIds: [1] });
+
+  const merged = memoryEntities.merge(duplicate.id, primary.id);
+  assert.equal(merged.ok, true);
+  assert.equal(memoryEntities.byId(duplicate.id)!.status, 'merged');
+  assert.ok(
+    memoryEntities.byId(primary.id)!.aliases.includes('кузнец Кром'),
+    'имя слитой сущности становится алиасом, иначе старые ссылки теряются'
+  );
+  assert.equal(memoryFacts.forEntity(duplicate.id).length, 0, 'факты слитой сущности уходят из активных');
+
+  const resolved = resolveEntityName(chatId, 'кузнец Кром');
+  assert.equal(resolved.status === 'resolved' ? resolved.entity.id : null, primary.id, 'слияние прозрачно');
+
+  assert.equal(memoryEntities.unmerge(duplicate.id).ok, true);
+  assert.equal(memoryEntities.byId(duplicate.id)!.status, 'active');
+});
+
+test('проекция считается из ленты: свежий факт на слот, старые не попадают', () => {
+  const chatId = newChat();
+  const { entity } = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Вдовиха Соня' });
+
+  memoryFacts.append({ chatId, entityId: entity.id, kind: 'state', text: 'сдаёт комнату под лестницей', messageIds: [1] });
+  memoryFacts.append({ chatId, entityId: entity.id, kind: 'state', text: 'отказывает братству в ночлеге', messageIds: [2] });
+  memoryFacts.append({ chatId, entityId: entity.id, kind: 'goal', text: 'не остаться одной', messageIds: [3] });
+
+  const projected = projectEntity(entity.id);
+  assert.equal(projected.projection.state, 'отказывает братству в ночлеге');
+  assert.equal(projected.projection.goal, 'не остаться одной');
+  assert.ok(projected.salience > 0);
+  assert.equal(projected.openThreads, 1);
+
+  refreshProjection(chatId, [entity.id]);
+  const stored = memoryEntities.byId(entity.id)!;
+  assert.equal(stored.state_projection?.state, 'отказывает братству в ночлеге');
+  assert.ok(stored.salience > 0);
+});
+
+test('словарь имён для экстрактора перечисляет алиасы и счётчики по видам', () => {
+  const chatId = newChat();
+  memoryEntities.upsert({ chatId, kind: 'npc', name: 'Марта Ветров', aliases: ['ведьма'] });
+  memoryEntities.upsert({ chatId, kind: 'location', name: 'башня Ворон' });
+
+  const dictionary = buildNameDictionary(chatId);
+  assert.match(dictionary, /npc: Марта Ветров \| алиасы: ведьма/);
+  assert.match(dictionary, /location: башня Ворон/);
+  assert.match(dictionary, /всего по видам -[^)]*npc: 1/);
+  assert.match(dictionary, /всего по видам -[^)]*location: 1/);
+  assert.match(buildNameDictionary(newChat()), /сущностей пока нет/);
+});
+
+test('очередь: дедупликация, порядок выбора, claim ровно один раз', () => {
+  const chatId = newChat();
+
+  const first = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'extract', dedupe: true });
+  const duplicate = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'extract', dedupe: true });
+  assert.ok(first);
+  assert.equal(duplicate, null, 'вторая такая же незавершённая задача не заводится');
+
+  const later = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'brief', runAfterMs: 60_000 });
+  assert.ok(later);
+
+  const next = memoryJobs.pickNext();
+  assert.ok(next, 'есть готовая задача');
+  assert.equal(next!.id, first!.id, 'первой берётся задача без паузы');
+
+  assert.equal(memoryJobs.claim(first!.id), true);
+  assert.equal(memoryJobs.claim(first!.id), false, 'задачу не возьмут дважды');
+  assert.equal(memoryJobs.byId(first!.id)!.status, 'running');
+});
+
+test('очередь: преэмепция в paused с checkpoint и возврат в queued (§12)', () => {
+  const chatId = newChat();
+  const job = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'backfill', payload: { from: 1 } })!;
+  memoryJobs.claim(job.id);
+  memoryJobs.setCheckpoint(job.id, { lastMessageId: 4210 });
+
+  const pausedCount = memoryJobs.pause(chatId);
+  assert.equal(pausedCount, 1);
+  const paused = memoryJobs.byId(job.id)!;
+  assert.equal(paused.status, 'paused');
+  assert.deepEqual(paused.checkpoint, { lastMessageId: 4210 }, 'точка продолжения обязана сохраниться');
+
+  assert.equal(memoryJobs.resume(chatId, 5_000), 1);
+  const resumed = memoryJobs.byId(job.id)!;
+  assert.equal(resumed.status, 'queued');
+  assert.deepEqual(resumed.checkpoint, { lastMessageId: 4210 }, 'resume не стирает checkpoint');
+  assert.equal(memoryJobs.pickNext()?.id ?? job.id, job.id);
+});
+
+test('очередь: сироты после падения процесса возвращаются в queued', () => {
+  const chatId = newChat();
+  const job = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'project' })!;
+  memoryJobs.claim(job.id);
+
+  assert.ok(memoryJobs.recoverOrphanRunning() >= 1);
+  assert.equal(memoryJobs.byId(job.id)!.status, 'queued');
+});
+
+test('статистика задач по чату не путает статусы', () => {
+  const chatId = newChat();
+  const a = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'extract' })!;
+  memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'brief' });
+  memoryJobs.claim(a.id);
+  memoryJobs.complete(a.id);
+  const failed = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'reseed' })!;
+  memoryJobs.claim(failed.id);
+  memoryJobs.fail(failed.id, 'эндпоинт недоступен');
+
+  const stats = memoryJobs.stats(chatId);
+  assert.equal(stats.done, 1);
+  assert.equal(stats.failed, 1);
+  assert.equal(stats.queued, 1);
+  assert.equal(stats.total, 3);
+});
+
+test('план композера сохраняется целиком и читается последним', () => {
+  const chatId = newChat();
+
+  const plan = memoryPlans.create({
+    chatId,
+    userMessageId: 900,
+    composer: { entities: ['Марта Ветров'], iterations: 2 },
+    injected: { entities: [{ id: 1, name: 'Марта Ветров', reason: 'упомянута' }], rejected: [] },
+    tokensMemory: 1200,
+    tokensWindow: 2600,
+  });
+  memoryPlans.create({
+    chatId,
+    userMessageId: 910,
+    composer: { entities: [] },
+    injected: { entities: [] },
+    fallbackReason: 'iterations',
+  });
+
+  const latest = memoryPlans.latest(chatId)!;
+  assert.equal(latest.user_message_id, 910);
+  assert.equal(latest.fallback_reason, 'iterations');
+  assert.equal(latest.composer_json.entities.length, 0);
+
+  const history = memoryPlans.history(chatId);
+  assert.equal(history.length, 2);
+  assert.equal(history[0].id, latest.id);
+
+  const stats = memoryPlans.fallbackStats(chatId);
+  assert.deepEqual(stats, { total: 2, fallbacks: 1 });
+
+  assert.equal(plan.tokens_memory, 1200);
+});
+
+test('сид: версия растёт, лок фиксирует выбор и прописывает чату', () => {
+  const chatId = newChat();
+
+  const draft = memorySeeds.create({
+    chatId,
+    promptText: 'мир такой-то',
+    promptHash: 'hash-1',
+    sources: { card: 'карта', hero: 'ГГ' },
+    sourcesHash: 'src-1',
+    droppedRules: ['правило про луну'],
+    model: 'Qwen3.8-27B-exl3-4bpw',
+  });
+  assert.equal(draft.status, 'draft');
+  assert.equal(draft.version, 1);
+  assert.deepEqual(draft.dropped_rules, ['правило про луну']);
+
+  const second = memorySeeds.create({
+    chatId,
+    promptText: 'мир такой-то, уточнено',
+    promptHash: 'hash-2',
+    sources: { card: 'карта', hero: 'ГГ' },
+    sourcesHash: 'src-2',
+  });
+  assert.equal(second.version, 2);
+  assert.equal(memorySeeds.current(chatId)!.id, second.id);
+  assert.equal(memorySeeds.locked(chatId), null, 'пока нет зафиксированного');
+
+  memorySeeds.lock(draft.id);
+  assert.equal(memorySeeds.locked(chatId)!.id, draft.id);
+  assert.equal((db.prepare('SELECT memory_seed_id AS id FROM chats WHERE id = ?').get(chatId) as { id: number }).id, draft.id);
+
+  memorySeeds.updatePrompt(draft.id, 'правь руками', 'hash-3');
+  assert.equal(memorySeeds.byId(draft.id)!.status, 'draft', 'ручная правка снимает лок (§5.3)');
+});
