@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import { LLM_CONNECTION_SAMPLING_COLUMNS } from '../utils/llm-connection-columns';
+import { applyMemorySchema } from '../memory/schema';
 
 const db: any = new Database('hometavern.db');
 
@@ -520,6 +521,24 @@ try {
   console.log('[Database] messages chat indexes checked/created');
 } catch (error) {
   console.error('[Database] messages indexes migration error:', error);
+}
+
+// Миграция: схемы режима «Память» (memory_* таблицы и колонки chats).
+// Вынесена в src/memory/schema.ts, чтобы идемпотентность можно было проверить
+// повторным вызовом на том же соединении (контур A), а не повторным стартом
+// процесса. Порядок важен: функция опирается на уже созданный таблицы chats.
+try {
+  const report = applyMemorySchema(db);
+  if (report.addedChatColumns.length || report.createdTables.length || report.createdIndexes.length) {
+    console.log(
+      `[Database] memory schema: +${report.addedChatColumns.length} колонок chats, ` +
+        `+${report.createdTables.length} таблиц, +${report.createdIndexes.length} индексов`
+    );
+  } else {
+    console.log('[Database] memory schema already up to date');
+  }
+} catch (error) {
+  console.error('[Database] memory schema migration error:', error);
 }
 
 export default db;
