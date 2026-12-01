@@ -690,7 +690,8 @@ CREATE INDEX idx_memory_facts_chat   ON memory_facts(chat_id, status, as_of_mess
 CREATE TABLE IF NOT EXISTS memory_fact_refs (
   fact_id    INTEGER NOT NULL,
   message_id INTEGER NOT NULL,
-  PRIMARY KEY (fact_id, message_id)
+  PRIMARY KEY (fact_id, message_id),
+  FOREIGN KEY (fact_id) REFERENCES memory_facts(id) ON DELETE CASCADE
 ) WITHOUT ROWID;
 CREATE INDEX idx_memory_fact_refs_msg ON memory_fact_refs(message_id);
 ```
@@ -741,12 +742,27 @@ CREATE TABLE IF NOT EXISTS memory_jobs (
   attempts    INTEGER NOT NULL DEFAULT 0,
   checkpoint  TEXT,                           -- JSON: где остановиться и продолжить
   error       TEXT,
-  run_after   DATETIME,                       -- пауза, пока идёт генерация
+  run_after   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, -- пауза, пока идёт генерация
   created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
   updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
 );
 CREATE INDEX idx_memory_jobs_pick ON memory_jobs(status, run_after);
+```
+
+> Поправка после проверки планировщика (контур A, `test/schema.test.ts`): в
+> §10 `run_after` был `DATETIME` (nullable), и форма выбора
+> `status='queued' AND (run_after IS NULL OR run_after <= now) ORDER BY id`
+> даёт `SCAN memory_jobs` - индекс не используется. Поэтому `run_after`
+> `NOT NULL DEFAULT CURRENT_TIMESTAMP` (смысл «готова сразу» выражается
+> значением, а не NULL), и очередь выбирает одной формой
+> `status='queued' AND run_after <= CURRENT_TIMESTAMP ORDER BY run_after`,
+> где индекс закрывает и фильтр, и порядок.
+>
+> Вторая правка схемы: `memory_fact_refs.fact_id` теперь с
+> `REFERENCES memory_facts(id) ON DELETE CASCADE`. Без этого удалённый факт
+> (retcon, пересборка) оставлял висячие ссылки, а обратный индекс - это ровно
+> то, чем инвалидация по правке сообщения и делается.
 
 CREATE TABLE IF NOT EXISTS memory_plans (
   id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1079,8 +1095,20 @@ CREATE INDEX idx_memory_plans_chat ON memory_plans(chat_id, created_at);
 | `extract_min_chars` | `80` | порог «служебная реплика» |
 | `extract_batch_pairs` | `1` | пара реплик за проход |
 | `brief_min_change` | `0.15` | порог materially-изменения для брифа |
+| `reasoning_budget_composer` | `1024` | `reasoning_budget_tokens` для композера и цикла агента |
+| `reasoning_budget_extractor` | `8192` | то же для экстрактора (в фоне) |
+| `reasoning_budget_merge` | `8192` | то же для мержера/засевателя |
 
 `.env`: `MEMORY_ENABLED` (общий рубильник), `MEMORY_MAX_JOBS`.
+
+**Бюджет размышления — обязательный параметр, не настройка качества (замер этапа 0).**
+На `Qwen3.8-27B-exl3-4bpw` без `reasoning_budget_tokens` модель черпает reasoning
+до `max_tokens` и возвращает пустой `content` (adherence 0 %); значение 32000
+даёт полный текст, но один вызов стоит 13.6 минуты. Значения выше — решение
+человека от 2026-12-01: **композер 1024, экстрактор 8192**. Цена: цикл композера
+≈ 1.5 минуты на 2 итерации (влезает в `loop_budget_ms`), батч экстрактора
+≈ 5.4 минуты (только фон). Связи, события и «состояние ГГ» появляются в выводе
+экстрактора начиная с 8192; при 512 их нет вовсе.
 
 ## 18. Что чиним независимо от режима
 
@@ -1153,6 +1181,32 @@ CREATE INDEX idx_memory_plans_chat ON memory_plans(chat_id, created_at);
 композера — крошечным, бриф — кэшироваться, извлечение — батчиться. Любое
 раздувание индекса или вывода композера окупается квадратом, потому что они
 платятся на каждом ходу.
+
+### 20.1 Поправка после этапа 0: вывод = текст ответа + размышление
+
+Таблица выше считала «выход» как текст ответа. На модели с separated reasoning
+это неверно: размышление декодируется теми же токенами и платится то же время.
+При бюджете 1024 реальный выход композера — не ~0.2k, а ~0.94k (829 размышления
++ 111 текста). Замер 2026-12-01 на `Qwen3.8-27B-exl3-4bpw`, decode ≈ 33 ток/с,
+префилл ≈ 100 ток/с, `cached_tokens` подтверждён (2716 из 3615 на 2-й итерации):
+
+| фаза | токенов на выходе (размышл.+текст) | время замера | вывод |
+|---|---|---|---|
+| композер, 1 итерация, бюджет 1024 | ~0.94k | 28–53 с | единственная итерация дороже половины всего `loop_budget_ms` |
+| цикл из 2 итераций (штатный исход) | ~1.9k | ~1.5 мин | в 5-минутный потолок влезает с запасом |
+| цикл из 4 итераций | ~3.8k | ~3.5 мин | на грани; 6 итераций уже выпадают из потолка |
+| экстрактор, батч пар, бюджет 8192 | ~9.2k | 322 с | фон; 5.4 минуты на батч — темп бэкфилла ~11 сообщений в минуту |
+| экстрактор, бюджет 512 | ~2.0k | 72 с | в 4.5 раза быстрее, но связей и событий нет |
+
+Следствия, которые нельзя игнорировать при проектировании:
+1. `loop_max_iterations = 10` недостижим при бюджете 1024 — цикл упрётся в
+   `loop_budget_ms` на 5-6 итерации. Реальный рабочий диапазон — 1-3 итерации,
+   что совпадает с оценкой §9.5.2 про 4-6 итераций на IQ4-квантах.
+2. Темп бэкфилла определяется бюджетом экстрактора. Полный контракт (8192)
+   означает часы на чат в 47k сообщений — поэтому дефолт §19.5 (сначала
+   последние ~50 сообщений) обязателен, а не опционален.
+3. Любое повышение бюджета размышления — это прямое умножение времени хода,
+   а не «чуть точнее формат». Изменение значений — только через §17.
 
 ## 21. Открытые вопросы
 
