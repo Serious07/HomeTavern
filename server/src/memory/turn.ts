@@ -1,0 +1,131 @@
+/**
+ * Проход режима внутри генерации ответа.
+ *
+ * Здесь живёт вся память-логика одного хода, чтобы `routes/chats.ts` остался с
+ * одной вставкой: собрать assembly или честно сказать, почему память не готова.
+ * Правило §16: ни один отказ памяти не превращается в ошибку генерации - худшее
+ * допустимое состояние это ответ без длинной памяти.
+ */
+
+import { contextService } from '../services/context.service';
+import { llmService, MemoryStreamAssembly } from '../services/llm.service';
+import { assemblePrompt, AssembledPrompt } from './assembly';
+import { ComposerResult, composeMemory } from './composer';
+import { memoryEventsHub } from './events';
+import { memoryChat, memoryJobs, memoryPlans, memorySeeds } from './repository';
+import { getMemorySettings, MemorySettings } from './settings';
+
+export interface MemoryTurnFailure {
+  ok: false;
+  reason: 'no-chat' | 'mode-full' | 'no-seed' | 'seed-draft';
+  message: string;
+}
+
+export interface MemoryTurnSuccess {
+  ok: true;
+  assembly: MemoryStreamAssembly;
+  composed: ComposerResult;
+  assembled: AssembledPrompt;
+  planId: number;
+  contextLimit: number;
+  settings: MemorySettings;
+}
+
+export type MemoryTurn = MemoryTurnFailure | MemoryTurnSuccess;
+
+/** Лимит контекста: тот же источник, что у «статистики контекста» (§9.4). */
+async function resolveContextLimit(chatId: number, userId: number, settings: MemorySettings): Promise<number> {
+  try {
+    const stats = await contextService.getChatContextStats(chatId, userId, false);
+    if (stats?.contextLimit && stats.contextLimit > 4096) return stats.contextLimit;
+  } catch {
+    /* статистика не обязательна: ниже запасной вариант из подключения */
+  }
+
+  const connection = llmService.getActiveConnection(userId);
+  const fromConnection = Number(connection?.context_length);
+  if (Number.isFinite(fromConnection) && fromConnection > 4096) return fromConnection;
+
+  return settings.window_max_tokens + 8192;
+}
+
+export async function prepareMemoryTurn(
+  chatId: number,
+  userId: number,
+  userMessage: string,
+  options: { signal?: AbortSignal; onPhase?: (phase: string, detail?: string) => void } = {}
+): Promise<MemoryTurn> {
+  const state = memoryChat.state(chatId);
+  if (!state) return { ok: false, reason: 'no-chat', message: 'Чат не найден' };
+  if (state.context_mode !== 'memory') return { ok: false, reason: 'mode-full', message: 'Чат в обычном режиме' };
+
+  const locked = memorySeeds.locked(chatId);
+  if (!locked) {
+    const draft = memorySeeds.current(chatId);
+    return draft
+      ? { ok: false, reason: 'seed-draft', message: 'Сид не подтверждён: проверь лор-бук и нажми «зафиксировать»' }
+      : { ok: false, reason: 'no-seed', message: 'У чата ещё нет сида - нажми «подготовить чат»' };
+  }
+
+  const settings = getMemorySettings(userId);
+  const contextLimit = await resolveContextLimit(chatId, userId, settings);
+
+  options.onPhase?.('память', 'индекс и цикл подбора');
+  const composed = await composeMemory(chatId, userId, userMessage, {
+    signal: options.signal,
+    onPhase: options.onPhase,
+    settings,
+  });
+
+  options.onPhase?.('сборка', 'блок [ПАМЯТЬ] и окно');
+  const assembled = assemblePrompt({
+    seedText: locked.prompt_text,
+    material: composed.material,
+    window: composed.window,
+    userMessage,
+    contextLimit,
+    settings,
+  });
+
+  const plan = memoryPlans.create({
+    chatId,
+    composer: {
+      iterations: composed.meta.iterations,
+      snapshots: composed.meta.snapshots,
+      rejected: { names: composed.meta.rejectedNames, messageIds: composed.meta.rejectedMessageIds },
+      tokensRead: composed.meta.tokensReadEstimate,
+      usageTotals: composed.meta.usageTotals,
+      brief: composed.material.brief,
+    },
+    injected: {
+      entities: composed.material.activated.map((card) => ({ id: card.id, name: card.name, kind: card.kind })),
+      readMessages: composed.material.readMessages.map((row) => row.id),
+      timeline: composed.material.timeline.map((event) => event.name),
+      trimmed: assembled.trimmed,
+    },
+    tokensMemory: assembled.tokensMemory,
+    tokensWindow: assembled.tokensWindow,
+    fallbackReason: composed.meta.fallbackReason,
+  });
+
+  return {
+    ok: true,
+    assembly: { messages: assembled.messages, planId: plan.id },
+    composed,
+    assembled,
+    planId: plan.id,
+    contextLimit,
+    settings,
+  };
+}
+
+/**
+ * После хода: фоновая запись. Dedupe обязателен - очередь не должна копить
+ * по одинаковой задаче на каждое нажатие enter.
+ */
+export function scheduleExtractionAfterTurn(chatId: number, userId: number): void {
+  const state = memoryChat.state(chatId);
+  if (!state || state.context_mode !== 'memory') return;
+  memoryJobs.enqueue({ chatId, userId, kind: 'extract', dedupe: true });
+  memoryEventsHub.emit(chatId, 'phase', { phase: 'фон', detail: 'извлечение поставлено в очередь' });
+}

@@ -774,6 +774,7 @@ export interface MemorySeedRecord {
   conflicts: string[];
   status: 'draft' | 'locked';
   model: string | null;
+  updated_at: string;
 }
 
 export class MemorySeedsRepository {
@@ -861,7 +862,73 @@ export class MemorySeedsRepository {
   }
 }
 
+/**
+ * Состояние чата как его видит режим. Отдельный репозиторий, а не поля
+ * `Chat` в `chat.repository`: колонки памяти живут в своём модуле, и типы
+ * существующего репозитория под новую фичу не правятся (§2.1).
+ */
+export interface MemoryChatState {
+  id: number;
+  user_id: number;
+  character_id: number;
+  title: string | null;
+  context_mode: 'full' | 'memory';
+  memory_seed_id: number | null;
+  memory_hero_variation_id: number | null;
+  memory_last_message_id: number | null;
+  memory_brief: string | null;
+  memory_brief_version: number;
+  memory_brief_hash: string | null;
+  memory_updated_at: string | null;
+}
+
+export class MemoryChatRepository {
+  state(chatId: number): MemoryChatState | null {
+    return (db
+      .prepare(
+        `SELECT id, user_id, character_id, title, context_mode, memory_seed_id, memory_hero_variation_id,
+                memory_last_message_id, memory_brief, memory_brief_version, memory_brief_hash, memory_updated_at
+         FROM chats WHERE id = ?`
+      )
+      .get(chatId) as MemoryChatState) ?? null;
+  }
+
+  setMode(chatId: number, mode: 'full' | 'memory'): void {
+    db.prepare('UPDATE chats SET context_mode = ?, memory_updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(mode, chatId);
+  }
+
+  setLastMessageId(chatId: number, messageId: number): void {
+    db.prepare('UPDATE chats SET memory_last_message_id = ?, memory_updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+      messageId,
+      chatId
+    );
+  }
+
+  setHeroVariation(chatId: number, variationId: number | null): void {
+    db.prepare('UPDATE chats SET memory_hero_variation_id = ?, memory_updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+      variationId,
+      chatId
+    );
+  }
+
+  setBrief(chatId: number, brief: string, hash: string): number {
+    const row = db
+      .prepare(
+        `UPDATE chats
+         SET memory_brief = ?,
+             memory_brief_hash = ?,
+             memory_brief_version = memory_brief_version + 1,
+             memory_updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?
+         RETURNING memory_brief_version AS version`
+      )
+      .get(brief, hash, chatId) as { version: number } | undefined;
+    return row?.version ?? 0;
+  }
+}
+
 export const memoryEntities = new MemoryEntitiesRepository();
+export const memoryChat = new MemoryChatRepository();
 export const memoryFacts = new MemoryFactsRepository();
 export const memoryLinks = new MemoryLinksRepository();
 export const memoryEvents = new MemoryEventsRepository();

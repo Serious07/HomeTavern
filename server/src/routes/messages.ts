@@ -15,11 +15,35 @@ import { EditedField } from '../utils/text-segments';
 import { messageRepository, UpdateMessageParams } from '../repositories/message.repository';
 import { chatRepository } from '../repositories/chat.repository';
 import db from '../config/database';
+import { memoryChat, memoryFacts, memoryJobs } from '../memory/repository';
+import { memoryQueue } from '../memory/queue';
 
 const router = Router();
 
 // Все роуты требуют аутентификации
 router.use(authenticate);
+
+/**
+ * Инвалидация памяти по правке сообщения (§16).
+ *
+ * Факты, ссылающиеся на сообщение, уходят в `retracted` - не удаляются: лента
+ * остаётся лентой, и «было так, потом перевернулось» различимо (§8.1.2).
+ * Пересборку затронутых проекций делает очередь, а не этот запрос.
+ */
+function invalidateMemory(chatId: number, messageId: number, reason: string): void {
+  try {
+    const state = memoryChat.state(chatId);
+    if (!state || state.context_mode !== 'memory') return;
+
+    const retracted = memoryFacts.retractForMessage(messageId);
+    if (retracted > 0) {
+      memoryJobs.enqueue({ chatId, userId: state.user_id, kind: 'project', payload: { reason }, dedupe: true });
+    }
+  } catch (error) {
+    // Память не имеет права ломать правку сообщения.
+    console.warn(`[messages] инвалидация памяти не удалась (chat=${chatId}, message=${messageId}):`, (error as Error).message);
+  }
+}
 
 /**
  * GET /api/chats/:chatId/messages
@@ -67,6 +91,13 @@ router.post('/chats/:chatId/messages', async (req: AuthenticatedRequest, res: Re
     const translatedContent = translated_content || null;
 
     const message = messageService.createMessage(chatId, userId, role, content, translatedContent);
+
+    if (role === 'user') {
+      // Мягкий лок preempt'ится ходом пользователя (§12): фон встаёт на паузу с
+      // checkpoint и продолжится, когда чат освободится.
+      memoryQueue.preempt(chatId);
+    }
+
     res.status(201).json(message);
   } catch (error) {
     const error_ = error as Error & { statusCode?: number };
@@ -101,6 +132,7 @@ router.put('/chats/:chatId/messages/:id', (req: AuthenticatedRequest, res: Respo
       return res.status(404).json({ error: 'Message not found or access denied' });
     }
 
+    invalidateMemory(chatId, messageId, 'правка сообщения');
     res.status(200).json(message);
   } catch (error) {
     const error_ = error as Error & { statusCode?: number };
@@ -133,6 +165,7 @@ router.delete('/chats/:chatId/messages/:id', (req: AuthenticatedRequest, res: Re
       return res.status(404).json({ error: 'Message not found or access denied' });
     }
 
+    invalidateMemory(chatId, messageId, 'удаление сообщения');
     res.status(200).json({ message: 'Message deleted successfully' });
   } catch (error) {
     res.status(500).json({ error: 'Internal server error' });
@@ -163,6 +196,7 @@ router.put('/chats/:chatId/messages/:id/hide', (req: AuthenticatedRequest, res: 
       return res.status(404).json({ error: 'Message not found or access denied' });
     }
 
+    invalidateMemory(chatId, messageId, 'сообщение скрыто');
     res.status(200).json(message);
   } catch (error) {
     res.status(500).json({ error: 'Internal server error' });
@@ -193,6 +227,7 @@ router.put('/chats/:chatId/messages/:id/show', (req: AuthenticatedRequest, res: 
       return res.status(404).json({ error: 'Message not found or access denied' });
     }
 
+    invalidateMemory(chatId, messageId, 'сообщение снова видно');
     res.status(200).json(message);
   } catch (error) {
     res.status(500).json({ error: 'Internal server error' });

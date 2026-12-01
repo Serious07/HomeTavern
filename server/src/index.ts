@@ -26,6 +26,8 @@ import settingsRoutes from './routes/settings';
 import quickRepliesRoutes from './routes/quick-replies';
 import llmConnectionsRoutes from './routes/llm-connections';
 import { initLlmConnectionsTable, seedConnectionsFromEnv } from './utils/llm-connections-init';
+import memoryRoutes from './routes/memory';
+import { memoryQueue } from './memory/queue';
 
 const app: Application = express();
 const PORT = parseInt(process.env.PORT || '4000', 10);
@@ -118,8 +120,15 @@ app.use('/api/quick-replies', quickRepliesRoutes);
 // LLM Connections routes
 app.use('/api/llm-connections', llmConnectionsRoutes);
 
+// Memory mode routes (режим «Память»)
+app.use('/api/memory', memoryRoutes);
+
 // Initialize LLM connections table
 initLlmConnectionsTable();
+
+// Фоновая очередь режима «Память»: одна задача на процесс, preempt по ходу
+// пользователя (см. §12). Выключается MEMORY_ENABLED=0.
+memoryQueue.start();
 
 // Автоматическое создание администратора при первом запуске
 const initializeAdminUser = async () => {

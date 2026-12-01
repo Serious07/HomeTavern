@@ -17,6 +17,11 @@ import { heroVariationRepository } from '../repositories/hero.variation.reposito
 import { Message } from '../types';
 import { stripThoughtTags } from '../utils/text';
 import db from '../config/database';
+import { prepareMemoryTurn, scheduleExtractionAfterTurn } from '../memory/turn';
+import { memoryQueue } from '../memory/queue';
+import { memoryChat, memoryJobs } from '../memory/repository';
+import { memoryEventsHub } from '../memory/events';
+import { MemoryStreamAssembly } from '../services/llm.service';
 
 // (removed - now using getTranslationService(userId).settings.enabled)
 
@@ -101,13 +106,34 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
    const timingContext: StreamTimingContext = { firstTokenTime: 0 };
 
    try {
-    // 1. Проверяем доступ к чату
-    const chat = await chatService.getChatWithMessages(chatId, userId);
-    if (!chat) {
-      sendSSEEvent(res, 'error', { message: 'Chat not found or access denied' });
-      res.end();
-      return;
-    }
+     // 1. Проверяем доступ к чату
+     const chatHeader = chatRepository.getChatById(chatId);
+     if (!chatHeader || chatHeader.user_id !== userId) {
+       sendSSEEvent(res, 'error', { message: 'Chat not found or access denied' });
+       res.end();
+       return;
+     }
+
+     // Memory-режим не должен тянуть всю историю: `getChatWithMessages`
+     // выбирает все сообщения чата и запускает ленивый перевод каждого (§18.2),
+     // а режиму нужны только последние реплики - остальное берёт память.
+     const contextMode = (chatHeader as any).context_mode === 'memory' ? 'memory' : 'full';
+     const chat: any = contextMode === 'memory'
+       ? { ...chatHeader, messages: messageRepository.getWindowByChatId(chatId, 40) }
+       : await chatService.getChatWithMessages(chatId, userId);
+
+     if (!chat) {
+       sendSSEEvent(res, 'error', { message: 'Chat not found or access denied' });
+       res.end();
+       return;
+     }
+
+     if (contextMode === 'memory') {
+       // Мягкий лок preempt'ится приходом сообщения: фон уходит в paused с
+       // checkpoint и продолжится в простое (§12).
+       memoryQueue.preempt(chatId);
+     }
+
 
     // 2. Находим последнее сообщение пользователя
     const userMessages = chat.messages.filter((m: any) => m.role === 'user');
@@ -274,9 +300,49 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
        console.log(`[ChatsRoute] Filtered out last user message (id=${lastUserMsgId}) from history to prevent duplication`);
      }
      
-     // 5. Генерируем поток ответа от LLM с отфильтрованной историей (timingContext передаётся для точного измерения скорости)
-     console.log('[ChatsRoute] Sending to LLM:', messageInEnglish);
-     const stream = llmService.generateStream(userId, chatId, messageInEnglish, abortController.signal, timingContext, filteredHistory);
+      // 4.9. Режим «Память»: вместо всей истории собираем сид + [ПАМЯТЬ] + окно.
+      // Отказ памяти не отменяет ответ (§16): если собрать нечего, чат честно
+      // говорит почему, но не падает с ошибкой генерации.
+      let memoryAssembly: MemoryStreamAssembly | undefined;
+      if (contextMode === 'memory') {
+        const sendPhase = (phase: string, detail?: string) => {
+          memoryEventsHub.emit(chatId, 'phase', { phase, detail });
+          if (!res.writableEnded) sendSSEEvent(res, 'memory_phase', { phase, detail });
+        };
+
+        const turn = await prepareMemoryTurn(chatId, userId, messageInEnglish, {
+          signal: abortController.signal,
+          onPhase: sendPhase,
+        });
+
+        if (!turn.ok) {
+          sendSSEEvent(res, 'memory_unavailable', { reason: turn.reason, message: turn.message });
+          sendSSEEvent(res, 'error', { message: turn.message });
+          res.end();
+          return;
+        }
+
+        memoryAssembly = turn.assembly;
+        if (!res.writableEnded) {
+          sendSSEEvent(res, 'memory_context', {
+            planId: turn.planId,
+            iterations: turn.composed.meta.iterations,
+            fallbackReason: turn.composed.meta.fallbackReason,
+            tokensSeed: turn.assembled.tokensSeed,
+            tokensMemory: turn.assembled.tokensMemory,
+            tokensWindow: turn.assembled.tokensWindow,
+            memoryBudget: turn.assembled.memoryBudget,
+            contextLimit: turn.contextLimit,
+            entities: turn.composed.material.activated.map((card) => ({ id: card.id, name: card.name, kind: card.kind })),
+            readMessages: turn.composed.material.readMessages.map((row) => row.id),
+            trimmed: turn.assembled.trimmed,
+          });
+        }
+      }
+
+      // 5. Генерируем поток ответа от LLM с отфильтрованной историей (timingContext передаётся для точного измерения скорости)
+      console.log('[ChatsRoute] Sending to LLM:', messageInEnglish);
+      const stream = llmService.generateStream(userId, chatId, messageInEnglish, abortController.signal, timingContext, filteredHistory, memoryAssembly);
 
     // 5. Создаем сообщение ассистента в БДО НЕ перед потоком (чтобы получить ID)
      const createdAt = new Date().toISOString();  // Сохраняем время создания в UTC ISO 8601
@@ -503,6 +569,12 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
       translatedText
     });
 
+    // 11.5. Память: ход состоялся - фоновое извлечение догоняет ленту. Ставится
+    // после done, чтобы не занимать очередь до того, как пользователь увидит ответ.
+    if (contextMode === 'memory') {
+      scheduleExtractionAfterTurn(chatId, userId);
+    }
+
   } catch (error) {
     console.error('Error in /api/chats/:chatId/stream:', error);
     sendSSEEvent(res, 'error', { 
@@ -575,19 +647,36 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
 /**
  * POST /api/chats
  * Создание чата
- * Body: { character_id: number, title?: string, greeting_index?: number }
+ * Body: { character_id: number, title?: string, greeting_index?: number, context_mode?: 'full'|'memory' }
  */
 router.post('/', async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user!.userId;
-    const { character_id, title, greeting_index } = req.body;
+    const { character_id, title, greeting_index, context_mode } = req.body;
 
     if (!character_id) {
       return res.status(400).json({ error: 'character_id is required' });
     }
 
+    // Режим выбирается явно при создании (§15.0), автоопределения по длине нет.
+    const memoryMode = context_mode === 'memory';
+
     const chat = await chatService.createChat(userId, character_id, title, greeting_index);
-    res.status(201).json(chat);
+
+    if (memoryMode) {
+      memoryChat.setMode(chat.id, 'memory');
+      // Сид запускается сразу, но не в этом запросе: генерация сида - это вызов
+      // модели, а создание чата обязано отвечать мгновенно.
+      memoryJobs.enqueue({
+        chatId: chat.id,
+        userId,
+        kind: 'reseed',
+        payload: { callLlm: true },
+        dedupe: true,
+      });
+    }
+
+    res.status(201).json({ ...chat, context_mode: memoryMode ? 'memory' : 'full', memory_seed_id: null });
   } catch (error) {
     const error_ = error as Error & { statusCode?: number };
     const statusCode = error_.statusCode || 400;
