@@ -29,6 +29,14 @@ import { previewAssembledPrompt } from '../memory/turn';
 
 const router = Router();
 
+// Сколько SSE-наблюдателей за воркером у каждого чата и таймер отложенной
+// паузы. Фоновая работа памяти привязана к присутствию клиента: когда последняя
+// вкладка чата закрывается/обновляется, фоновые задачи уходят в paused с
+// checkpoint. Дебаунс защищает от ложной паузы на кратковременном переподключении
+// EventSource.
+const memorySubscribers = new Map<number, number>();
+const memoryPauseTimers = new Map<number, NodeJS.Timeout>();
+
 interface ChatAccess {
   chatId: number;
   userId: number;
@@ -416,6 +424,7 @@ router.post('/extract/:chatId', authenticate, (req: AuthenticatedRequest, res: R
 router.get('/index/:chatId/stream', authenticate, (req: AuthenticatedRequest, res: Response) => {
   const access = ownChat(req, res, req.params.chatId);
   if (!access) return;
+  const chatId = access.chatId;
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -426,14 +435,44 @@ router.get('/index/:chatId/stream', authenticate, (req: AuthenticatedRequest, re
     res.write(`event: memory\ndata: ${JSON.stringify(event)}\n\n`);
   };
 
-  for (const event of memoryEventsHub.recent(access.chatId)) send(event);
+  // Хвост буфера проигрываем только пока задача реально идёт. На холостом чате
+  // перезагрузка страницы иначе получает старые токены уже завершённой задачи и
+  // «бегущая строка» вспыхивает, будто память снова заработала (§14, отзыв).
+  const jobStats = memoryJobs.stats(chatId);
+  if (jobStats.running + jobStats.queued > 0) {
+    for (const event of memoryEventsHub.recent(chatId)) send(event);
+  }
 
-  const unsubscribe = memoryEventsHub.subscribe(access.chatId, send);
+  const unsubscribe = memoryEventsHub.subscribe(chatId, send);
   const keepAlive = setInterval(() => res.write(': keep-alive\n\n'), 15_000);
+
+  // Отменяем отложенную паузу: чат снова под наблюдением.
+  const pendingPause = memoryPauseTimers.get(chatId);
+  if (pendingPause) {
+    clearTimeout(pendingPause);
+    memoryPauseTimers.delete(chatId);
+  }
+  memorySubscribers.set(chatId, (memorySubscribers.get(chatId) ?? 0) + 1);
 
   req.on('close', () => {
     clearInterval(keepAlive);
     unsubscribe();
+    const left = (memorySubscribers.get(chatId) ?? 1) - 1;
+    if (left > 0) {
+      memorySubscribers.set(chatId, left);
+      return;
+    }
+    memorySubscribers.delete(chatId);
+    // Последняя вкладка ушла - прерываем фоновую работу памяти с checkpoint.
+    // Дебаунс: если за это время кто-то переподключился, паузу не ставим.
+    const timer = setTimeout(() => {
+      memoryPauseTimers.delete(chatId);
+      if ((memorySubscribers.get(chatId) ?? 0) === 0) {
+        memoryJobs.pause(chatId);
+      }
+    }, 2000);
+    if (typeof timer.unref === 'function') timer.unref();
+    memoryPauseTimers.set(chatId, timer);
   });
 });
 

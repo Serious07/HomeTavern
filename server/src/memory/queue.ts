@@ -185,7 +185,7 @@ class MemoryQueue {
             recentFirst: payload.recentFirst ?? 50,
             maxBatches: payload.maxBatches ?? 500,
             budgetMs: payload.budgetMs ?? 30 * 60_000,
-            shouldStop: () => llmService.isGenerating(job.chat_id),
+            shouldStop: () => llmService.isGenerating(job.chat_id) || !memoryJobs.isRunning(job.id),
             onToken: pump.onToken,
             onReasoning: pump.onReasoning,
             onProgress: (current) => {

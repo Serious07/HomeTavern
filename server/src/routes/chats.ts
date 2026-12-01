@@ -49,6 +49,9 @@ function formatSSEEvent(eventType: string, data: any): string {
  * Отправка SSE события
  */
 function sendSSEEvent(res: Response, eventType: string, data: any): void {
+  // Клиент мог закрыть/обновить страницу (или генерация прервана по закрытию
+  // сокета): запись в мёртвый response не должна бросать.
+  if (res.writableEnded || res.destroyed) return;
   res.write(formatSSEEvent(eventType, data));
 }
 
@@ -103,9 +106,14 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
    // Контекст для отслеживания времени первого токена.
    // firstTokenTime устанавливается при получении первого токена от LLM,
    // что исключает время предпроцессинга из расчёта скорости генерации.
-   const timingContext: StreamTimingContext = { firstTokenTime: 0 };
+    const timingContext: StreamTimingContext = { firstTokenTime: 0 };
 
-   try {
+    // Клиент закрыл/обновил страницу: генерацию и пустую заготовку ответа
+    // дорабатывать нельзя - прерываем по закрытию соединения (см. onClose ниже).
+    let clientDisconnected = false;
+    let onClientClose: (() => void) | null = null;
+
+    try {
      // 1. Проверяем доступ к чату
      const chatHeader = chatRepository.getChatById(chatId);
      if (!chatHeader || chatHeader.user_id !== userId) {
@@ -289,6 +297,14 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
      
      // Сохраняю AbortController в LLMService для возможности отмены
      llmService.setAbortController(chatId, abortController);
+
+     // Отмена по закрытию сокета: обновление или закрытие вкладки обрывают и
+     // предпроцессинг памяти (prepareMemoryTurn), и саму генерацию LLM.
+     onClientClose = () => {
+       clientDisconnected = true;
+       abortController.abort();
+     };
+     req.on('close', onClientClose);
      
      // 4.5. Фильтруем последнее сообщение пользователя из истории, чтобы избежать дублирования
      // т.к. currentMessage (messageInEnglish) будет добавлен отдельно в formatMessagesForQwen
@@ -403,6 +419,14 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
       }
     } finally {
       clearInterval(keepAliveInterval);
+    }
+
+    // Клиент ушёл, а реплики не успело родиться: пустой ассистент в истории не
+    // нужен, и извлечение по пустому ходу тоже. Пишется только непустой ответ.
+    if (clientDisconnected && !fullContent.trim()) {
+      console.log(`[ChatsRoute] Client disconnected with empty reply for chat ${chatId}; removing empty assistant message`);
+      messageRepository.deleteMessage(tempMessage.id);
+      return;
     }
 
     // Если модель упорно копирует собственный предыдущий ход, пустую запись в
@@ -581,6 +605,7 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
       message: error instanceof Error ? error.message : 'Unknown error'
     });
   } finally {
+    if (onClientClose) req.removeListener('close', onClientClose);
     // Очищаем AbortController
     llmService.setAbortController(chatId, null);
     res.end();

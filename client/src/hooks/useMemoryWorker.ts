@@ -21,7 +21,7 @@ import { MemoryState } from '../types';
 const TAIL_LIMIT = 600;
 
 const KIND_LABEL: Record<string, string> = {
-  reseed: 'сею мир',
+  reseed: 'формирую первые воспоминания',
   backfill: 'читаю историю в память',
   extract: 'извлекаю из последних реплик',
   project: 'пересобираю состояние',
@@ -132,7 +132,11 @@ export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMem
     (state?.counts.jobs.queued ?? 0) > 0 ||
     (state?.queue.running ?? 0) > 0;
   const busy = enabled && (liveBusy || stateBusy);
-  const blockSend = enabled && (busy || !ready);
+  // До первого опроса состояние неизвестно (state=null → ready=false) - не
+  // блокируем отправку на этом неведении: иначе на обновлении готового чата на
+  // мгновение вспыхивает «Память готовит мир». Блокируем, только когда реально
+  // заведомо не готовы (состояние загружено и ready=false).
+  const blockSend = enabled && (busy || (loaded && !ready));
 
   // Осели - убираем хвост и подпись, чтобы «бегущая строка» не висела после
   // завершения LLM. Ошибку не трогаем: её пользователь должен разбирать.

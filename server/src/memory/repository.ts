@@ -835,6 +835,11 @@ export class MemoryJobsRepository {
     return info.changes;
   }
 
+  /** Жива ли ещё взятая в работу задача (не снята ли в paused/failed извне). */
+  isRunning(jobId: number): boolean {
+    return db.prepare("SELECT 1 FROM memory_jobs WHERE id = ? AND status = 'running'").get(jobId) !== undefined;
+  }
+
   setCheckpoint(jobId: number, checkpoint: unknown): void {
     db.prepare('UPDATE memory_jobs SET checkpoint = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
       JSON.stringify(checkpoint),
