@@ -230,6 +230,14 @@ export class MemoryEntitiesRepository {
       .all(chatId) as Array<{ kind: string; status: string; count: number }>;
   }
 
+  /** Активные сущности чата: число, без загрузки строк (для частого /state). */
+  countActive(chatId: number): number {
+    const row = db
+      .prepare("SELECT COUNT(*) AS c FROM memory_entities WHERE chat_id = ? AND status = 'active'")
+      .get(chatId) as { c: number };
+    return row.c;
+  }
+
   addAliases(entityId: number, aliases: string[]): MemoryEntity | null {
     const entity = this.byId(entityId);
     if (!entity) return null;
@@ -434,6 +442,43 @@ export class MemoryFactsRepository {
   retractForMessage(messageId: number): number {
     const info = db.prepare("UPDATE memory_facts SET status = 'retracted' WHERE id IN (SELECT fact_id FROM memory_fact_refs WHERE message_id = ?)").run(messageId);
     return info.changes;
+  }
+
+  /**
+   * Отмена ретракта при возврате сообщения в вид (§16): факт снова активен,
+   * только если ВСЕ его ссылки снова указывают на видимые сообщения. Сравнение
+   * идёт по строкам-ссылкам, а не по source_message_ids: если одна из опорных
+   * сообщений была удалена (строка-ссылка осталась, а сообщения нет), факт не
+   * воскресает - иначе вернёмся к факту, подкреплённому стёртым сообщением.
+   */
+  restoreForMessage(messageId: number): number {
+    const candidates = db
+      .prepare(
+        `SELECT DISTINCT r.fact_id AS id
+         FROM memory_fact_refs r
+         WHERE r.message_id = ?
+           AND r.fact_id IN (SELECT id FROM memory_facts WHERE status = 'retracted')`
+      )
+      .all(messageId) as Array<{ id: number }>;
+
+    const visibility = db.prepare(
+      `SELECT (SELECT COUNT(*) FROM memory_fact_refs WHERE fact_id = f.id) AS total_refs,
+              (SELECT COUNT(*) FROM memory_fact_refs r
+                 JOIN messages m ON m.id = r.message_id
+                WHERE r.fact_id = f.id AND m.hidden = 0) AS visible_refs
+       FROM memory_facts f WHERE f.id = ?`
+    );
+    const activate = db.prepare("UPDATE memory_facts SET status = 'active' WHERE id = ?");
+
+    let changed = 0;
+    for (const candidate of candidates) {
+      const row = visibility.get(candidate.id) as { total_refs: number; visible_refs: number } | undefined;
+      if (row && row.total_refs > 0 && row.total_refs === row.visible_refs) {
+        activate.run(candidate.id);
+        changed += 1;
+      }
+    }
+    return changed;
   }
 
   counts(chatId: number): { total: number; active: number } {

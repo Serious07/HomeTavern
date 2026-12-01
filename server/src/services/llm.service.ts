@@ -1592,19 +1592,12 @@ export class LLMService {
     * routes/chats.ts и снимается в finally.
     */
    isGenerating(chatId?: number): boolean {
-     if (chatId === undefined) {
-       return this.activeAbortControllers.size > 0;
-     }
-     return this.activeAbortControllers.has(chatId);
-   }
-
-  /**
-    * Список чатов, в которых прямо сейчас идёт генерация.
-    */
-   getActiveGenerationChatIds(): number[] {
-     return Array.from(this.activeAbortControllers.keys());
-   }
-
+      if (chatId === undefined) {
+        return this.activeAbortControllers.size > 0;
+      }
+      return this.activeAbortControllers.has(chatId);
+    }
+ 
   /**
     * Установка AbortController для чата
     */

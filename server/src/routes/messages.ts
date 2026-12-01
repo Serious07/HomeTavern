@@ -46,6 +46,25 @@ function invalidateMemory(chatId: number, messageId: number, reason: string): vo
 }
 
 /**
+ * Возврат сообщения в вид: не отзываем ничего - наоборот, поднимаем `retracted`
+ * факты, у которых все опорные сообщения снова видимы (§16). Вызов `show`
+ * симметричен `hide`: иначе спрятать-и-вернуть необратимо терял бы память.
+ */
+function restoreMemory(chatId: number, messageId: number, reason: string): void {
+  try {
+    const state = memoryChat.state(chatId);
+    if (!state || state.context_mode !== 'memory') return;
+
+    const restored = memoryFacts.restoreForMessage(messageId);
+    if (restored > 0) {
+      memoryJobs.enqueue({ chatId, userId: state.user_id, kind: 'project', payload: { reason }, dedupe: true });
+    }
+  } catch (error) {
+    console.warn(`[messages] восстановление памяти не удалось (chat=${chatId}, message=${messageId}):`, (error as Error).message);
+  }
+}
+
+/**
  * GET /api/chats/:chatId/messages
  * Получение сообщений чата
  */
@@ -227,7 +246,7 @@ router.put('/chats/:chatId/messages/:id/show', (req: AuthenticatedRequest, res: 
       return res.status(404).json({ error: 'Message not found or access denied' });
     }
 
-    invalidateMemory(chatId, messageId, 'сообщение снова видно');
+    restoreMemory(chatId, messageId, 'сообщение снова видно');
     res.status(200).json(message);
   } catch (error) {
     res.status(500).json({ error: 'Internal server error' });

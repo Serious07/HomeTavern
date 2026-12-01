@@ -72,7 +72,7 @@ router.get('/state/:chatId', authenticate, (req: AuthenticatedRequest, res: Resp
       briefVersion: state?.memory_brief_version ?? 0,
     },
     counts: {
-      entities: memoryEntities.list(access.chatId, { limit: 5000 }).length,
+      entities: memoryEntities.countActive(access.chatId),
       facts: memoryFacts.counts(access.chatId),
       links: memoryLinks.counts(access.chatId),
       events: memoryEvents.counts(access.chatId),
@@ -376,17 +376,23 @@ router.post('/index/:chatId', authenticate, (req: AuthenticatedRequest, res: Res
   res.json({ queued: Boolean(job), jobId: job?.id ?? null, stats: memoryJobs.stats(access.chatId) });
 });
 
-router.post('/extract/:chatId', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+router.post('/extract/:chatId', authenticate, (req: AuthenticatedRequest, res: Response) => {
   const access = ownChat(req, res, req.params.chatId);
   if (!access) return;
 
-  const { extractNextBatch } = await import('../memory/extract');
-  try {
-    const outcome = await extractNextBatch(access.chatId, access.userId);
-    res.json(outcome);
-  } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
-  }
+  // Извлечение - это вызов модели: оно идёт в очередь, а не в этот запрос,
+  // иначе обходит гарантии очереди (одна задача на процесс, пауза на ходе
+  // пользователя, ожидание свободного слота) и может пойти параллельно с
+  // фоновым извлечением или ответом - гонка по `memory_last_message_id`.
+  const job = memoryJobs.enqueue({
+    chatId: access.chatId,
+    userId: access.userId,
+    kind: 'extract',
+    dedupe: true,
+  });
+  memoryEventsHub.emit(access.chatId, 'phase', { phase: 'фон', detail: 'извлечение поставлено в очередь' });
+
+  res.status(202).json({ queued: Boolean(job), jobId: job?.id ?? null, stats: memoryJobs.stats(access.chatId) });
 });
 
 /** SSE ленты процессов (§15.2): сначала хвост буфера, потом живой поток. */

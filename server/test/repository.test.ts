@@ -460,3 +460,41 @@ test('предложения: дедуп незакрытого подозрен
   const againAfter = memorySuggestions.add({ chatId, kind: 'merge', entityId: a.id, targetEntityId: b.id });
   assert.notEqual(againAfter!.id, first!.id, 'после закрытия подозрение можно завести заново');
 });
+
+test('откат/возврат факта по скрытию: show поднимает retracted, hide отзывает (§16)', () => {
+  const chatId = newChat();
+  const insMsg = db.prepare('INSERT INTO messages (chat_id, role, content, hidden) VALUES (?, ?, ?, 0)');
+  const m1 = Number(insMsg.run(chatId, 'user', 'первая реплика').lastInsertRowid);
+  const m2 = Number(insMsg.run(chatId, 'assistant', 'ответ').lastInsertRowid);
+  const { entity } = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Свидетель' });
+
+  const single = memoryFacts.append({ chatId, entityId: entity.id, kind: 'state', text: 'видел всё', messageIds: [m1] });
+  const double = memoryFacts.append({ chatId, entityId: entity.id, kind: 'trait', text: 'опора на два', messageIds: [m1, m2] });
+
+  db.prepare('UPDATE messages SET hidden = 1 WHERE id = ?').run(m1);
+  assert.ok(memoryFacts.retractForMessage(m1) >= 2);
+  assert.equal(memoryFacts.byId(single.fact.id)!.status, 'retracted');
+
+  db.prepare('UPDATE messages SET hidden = 0 WHERE id = ?').run(m1);
+  assert.equal(memoryFacts.restoreForMessage(m1), 2, 'оба факта возвращаются, когда ссылки снова видны');
+  assert.equal(memoryFacts.byId(single.fact.id)!.status, 'active');
+  assert.equal(memoryFacts.byId(double.fact.id)!.status, 'active');
+
+  db.prepare('UPDATE messages SET hidden = 1 WHERE id = ?').run(m2);
+  memoryFacts.retractForMessage(m2);
+  assert.equal(memoryFacts.byId(double.fact.id)!.status, 'retracted');
+  assert.equal(memoryFacts.restoreForMessage(m2), 0, 'пока m2 скрыт, факт на нём не возвращается');
+  assert.equal(memoryFacts.byId(single.fact.id)!.status, 'active', 'одиночный факт на видимом m1 не затронут');
+});
+
+test('счёт активных сущностей идёт через COUNT и не включает merged', () => {
+  const chatId = newChat();
+  memoryEntities.upsert({ chatId, kind: 'npc', name: 'Альфа' });
+  memoryEntities.upsert({ chatId, kind: 'npc', name: 'Бета' });
+  const dup = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Дубль' }).entity;
+  const keep = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Гамма' }).entity;
+
+  assert.equal(memoryEntities.countActive(chatId), 4);
+  memoryEntities.merge(dup.id, keep.id);
+  assert.equal(memoryEntities.countActive(chatId), 3, 'слитая сущность уходит из активных');
+});

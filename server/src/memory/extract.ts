@@ -409,10 +409,18 @@ export interface BackfillProgress {
 }
 
 /**
- * Догонка ленты (§19.5, DECIDED-BY-AGENT): сначала последние `recent` сообщений,
- * чтобы режим заговорил за минуты, затем хронологически от начала. Между batch
- * - проверочная точка: очередь снимает задачу с выполнения, если пользователь
- * начал отвечать (§12).
+ * Догонка ленты (§19.5): проходим хронологически от самого раннего неизвлечённого
+ * сообщения (курсор `memory_last_message_id`) до конца, батчами. Между батчами -
+ * проверочная точка: очередь снимает задачу с выполнения, если пользователь начал
+ * отвечать (§12), и ограничивает проход по времени/числу батчей; упавший процесс
+ * продолжается с курсора, а не с начала.
+ *
+ * Почему хронологически, а не «сначала свежий хвост»: единственный курсор
+ * `memory_last_message_id` описывает СПЛОШНОЙ низ (всё ≤ курсора извлечено).
+ * Прыжок курсора в конец, чтобы сначала взять последние N сообщений, помечает
+ * старшую историю извлечённой, хотя она не извлечена, - и она уже никогда не
+ * попадает в память. Прогноз «свежее сначала» даёт окно хода (его читают из
+ * messages напрямую), а память добирается старшим первым и корректно.
  */
 export async function backfillChat(
   chatId: number,
@@ -441,18 +449,9 @@ export async function backfillChat(
     elapsedMs: 0,
   };
 
-  if (options.recentFirst) {
-    const bounds = db
-      .prepare('SELECT MIN(id) AS firstId, MAX(id) AS lastId FROM messages WHERE chat_id = ? AND hidden = 0')
-      .get(chatId) as { firstId: number | null; lastId: number | null };
-    if (bounds.lastId && bounds.firstId) {
-      const chat = memoryChat.state(chatId);
-      if ((chat?.memory_last_message_id ?? 0) === 0) {
-        const startId = Math.max(bounds.firstId - 1, bounds.lastId - options.recentFirst);
-        db.prepare('UPDATE chats SET memory_last_message_id = ? WHERE id = ?').run(startId, chatId);
-      }
-    }
-  }
+  // Курсор `memory_last_message_id` - единственный источник «докуда извлечено»;
+  // бэкфилл не переставляет его и не перескакивает через сообщения (см. шапку
+  // функции): только движение вперёд от текущего низа до конца.
 
   while (progress.batches < maxBatches) {
     if (options.shouldStop?.()) {

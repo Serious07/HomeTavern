@@ -732,6 +732,10 @@ router.delete('/:id', (req: AuthenticatedRequest, res: Response) => {
       return res.status(404).json({ error: 'Chat not found or access denied' });
     }
 
+    // Память чата удаляется каскадом в БД; чистим и in-memory ленту SSE-хаба,
+    // иначе на каждый удалённый чат остаётся буфер событий на век процесса.
+    memoryEventsHub.forget(chatId);
+
     res.status(200).json({ message: 'Chat deleted successfully' });
   } catch (error) {
     res.status(500).json({ error: 'Internal server error' });

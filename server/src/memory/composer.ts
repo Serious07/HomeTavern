@@ -142,7 +142,12 @@ export function renderCounters(all: Array<{ kind: string; status: string; count:
     .join('; ');
 }
 
-function cardFor(entity: MemoryEntity, asOfMessageId: number | null, factsLimit = 6): EntityCard {
+function cardFor(
+  entity: MemoryEntity,
+  asOfMessageId: number | null,
+  nameOf: (id: number) => string,
+  factsLimit = 6
+): EntityCard {
   const facts = memoryFacts
     .forEntity(entity.id, { limit: 200 })
     .filter((fact) => fact.as_of_message_id === null || asOfMessageId === null || fact.as_of_message_id <= asOfMessageId)
@@ -152,7 +157,7 @@ function cardFor(entity: MemoryEntity, asOfMessageId: number | null, factsLimit 
   const links = memoryLinks.forEntity(entity.id, 12).map((link) => ({
     kind: link.kind,
     direction: (link.direction === 'out' ? 'из' : 'в') as 'из' | 'в',
-    other: memoryEntities.byId(link.direction === 'out' ? link.to_entity_id : link.from_entity_id)?.name ?? '?',
+    other: nameOf(link.direction === 'out' ? link.to_entity_id : link.from_entity_id),
   }));
 
   return {
@@ -208,6 +213,11 @@ export async function composeMemory(
   const windowText = [...window.map((row) => row.content), userMessage].join('\n');
 
   const allEntities = memoryEntities.list(chatId, { status: 'active', limit: 2000 });
+  // Имена концов связей берём из уже загруженного списка, а не по одному
+  // SELECT на ссылку (иначе ~60 карточек × 12 связей = сотни запросов на ход).
+  // Резервный поId - для концов, ушедших в merged вне активного списка.
+  const nameById = new Map<number, string>(allEntities.map((entity) => [entity.id, entity.name]));
+  const nameOf = (id: number): string => nameById.get(id) ?? memoryEntities.byId(id)?.name ?? '?';
   const mentioned = mentionsEntities(windowText, allEntities);
   const hero = allEntities.find((entity) => entity.kind === 'hero');
   const openThreads = allEntities.filter((entity) => entity.open_threads > 0);
@@ -220,7 +230,7 @@ export async function composeMemory(
   const index = renderIndex(indexPool);
 
   const asOfMessageId = window.length ? window[window.length - 1].id : null;
-  const activatedCards: EntityCard[] = indexPool.map((entity) => cardFor(entity, asOfMessageId));
+  const activatedCards: EntityCard[] = indexPool.map((entity) => cardFor(entity, asOfMessageId, nameOf));
 
   const material: MaterialBundle = {
     index,
@@ -382,7 +392,7 @@ export async function composeMemory(
       .filter((entity) => !material.activated.some((card) => card.id === entity!.id)) as MemoryEntity[];
 
     if (newlyActivated.length) {
-      const cards = newlyActivated.map((entity) => cardFor(entity, asOfMessageId));
+      const cards = newlyActivated.map((entity) => cardFor(entity, asOfMessageId, nameOf));
       material.activated.push(...cards);
       for (const card of cards) {
         for (const fact of card.facts) {

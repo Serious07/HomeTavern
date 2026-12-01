@@ -71,13 +71,6 @@ class MemoryEventHub {
     return buffer.slice(-limit);
   }
 
-  listenerCount(chatId?: number): number {
-    if (chatId !== undefined) return this.listeners.get(chatId)?.size ?? 0;
-    let total = 0;
-    for (const set of this.listeners.values()) total += set.size;
-    return total;
-  }
-
   forget(chatId: number): void {
     this.ring.delete(chatId);
   }
