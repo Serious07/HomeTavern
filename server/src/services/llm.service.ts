@@ -2226,33 +2226,115 @@ export class LLMService {
   /**
    * Генерация текста на основе простого промпта (без привязки к чату)
    * @param prompt - Промпт для генерации
-   * @returns Сгенерированный текст
+   * @param options - необязательный: режим для вспомогательных проходов режима
+   *   «Память» (см. §11 плана). Без options поведение ровно прежнее - один
+   *   user-сообщение, temperature 0.7, max_tokens из окружения, без стрима.
    */
-  async generateFromPrompt(prompt: string): Promise<string> {
-    const messages: LLMMessage[] = [
-      {
-        role: 'user',
-        content: prompt
-      }
-    ];
-
+  async generateFromPrompt(prompt: string, options: AuxGenerationOptions = {}): Promise<string> {
     // Проверяем наличие клиента
     if (!this.client) {
       throw new Error('LLM client not available');
     }
 
-    // Отправляем запрос к LLM без потока
-    const response = await this.client.chatCompletionsCreate({
-      model: this.model,
-      messages: messages,
-      stream: false,
-      temperature: 0.7,
-      max_tokens: parseInt(process.env.LLM_MAX_TOKENS || '') || 64000,
-    });
+    const messages: LLMMessage[] = options.messages ?? [{ role: 'user', content: prompt }];
+    const hasOptions = Object.keys(options).length > 0;
 
-    const content = response.choices?.[0]?.message?.content || '';
+    if (!hasOptions) {
+      // Отправляем запрос к LLM без потока
+      const response = await this.client.chatCompletionsCreate({
+        model: this.model,
+        messages: messages,
+        stream: false,
+        temperature: 0.7,
+        max_tokens: parseInt(process.env.LLM_MAX_TOKENS || '') || 64000,
+      });
+
+      const content = response.choices?.[0]?.message?.content || '';
+      return content;
+    }
+
+    // Вспомогательный проход: стрим, свой temperature/max_tokens, своё управление
+    // размышлением. Стрим обязателен (§11) - иначе лента прогресса нечем кормится,
+    // и латентность от этого не страдает: генерация та же, не буферизуется только
+    // целиком до разбора.
+    const body = this.buildChatRequestBody(
+      messages,
+      options.maxTokens ?? 512,
+      options.stop ?? null,
+      {
+        temperature: options.temperature,
+        topP: options.topP,
+        thinkingControl: options.thinkingControl,
+        reasoningEffort: options.reasoningEffort,
+      }
+    );
+
+    // Бюджет размышления - поле вспомогательного прохода, в основной путь ответа
+    // не попадает. Без него Strata уходит в размышление до упора в max_tokens и
+    // возвращает пустой content ("reached max tokens while still thinking"), то
+    // есть весь structured-output контракт превращается в ноль распарсенных ответов.
+    if (options.reasoningBudgetTokens && options.reasoningBudgetTokens > 0) {
+      body.reasoning_budget_tokens = options.reasoningBudgetTokens;
+    }
+
+    const response = await this.client.chatCompletionsCreate(body, { signal: options.signal });
+
+    let content = '';
+    let firstTokenSeen = false;
+
+    if (response && typeof response[Symbol.asyncIterator] === 'function') {
+      for await (const chunk of response as AsyncIterable<any>) {
+        if (chunk.usage) options.onUsage?.(chunk.usage);
+        const delta = chunk.choices?.[0]?.delta ?? {};
+        if (delta.reasoning || delta.reasoning_content) {
+          options.onReasoning?.(delta.reasoning || delta.reasoning_content);
+        }
+        const token = delta.content;
+        if (!token) continue;
+        if (!firstTokenSeen) {
+          firstTokenSeen = true;
+          options.onFirstToken?.();
+        }
+        content += token;
+        options.onToken?.(token);
+      }
+    } else {
+      content = response?.choices?.[0]?.message?.content || '';
+      if (content) {
+        options.onFirstToken?.();
+        options.onToken?.(content);
+      }
+    }
+
     return content;
   }
+}
+
+/**
+ * Параметры вспомогательного LLM-прохода (сид / экстрактор / композер / бриф).
+ * Отдельной модели нет - всё идёт через активное подключение (§2.6).
+ */
+export interface AuxGenerationOptions {
+  /** Готовая переписка вместо одиночного prompt (нужно циклу агента). */
+  messages?: LLMMessage[];
+  temperature?: number;
+  topP?: number;
+  maxTokens?: number;
+  signal?: AbortSignal;
+  /** Каждый content-токен: по нему лента процессов идёт в SSE. */
+  onToken?: (token: string) => void;
+  /** Момент первого content-токена: по нему мерят префилл. */
+  onFirstToken?: () => void;
+  /** Токены размышления: отдельно от content, чтобы мерить, сколько съедает thinking. */
+  onReasoning?: (token: string) => void;
+  /** usage из последнего чанка: точные prompt/completion/reasoning токены. */
+  onUsage?: (usage: any) => void;
+  /** Потолок размышления (Strata: reasoning_budget_tokens). max_tokens обязан быть больше. */
+  reasoningBudgetTokens?: number;
+  /** 'reasoning_effort' | 'chat_template_kwargs' | иное значение = размышление не трогать. */
+  thinkingControl?: string;
+  reasoningEffort?: string;
+  stop?: string[];
 }
 
 export const llmService = new LLMService();
