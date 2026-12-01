@@ -78,4 +78,8 @@ echo "В браузере вход под своими данными (копи�
 echo "Живой сервер на том же порту будет конфликтовать - либо остановите его."
 
 cd "${RUN_DIR}"
-exec "${SERVER_DIR}/node_modules/.bin/ts-node-dev" --respawn --transpile-only "${SERVER_DIR}/src/index.ts"
+# Каталог прогона лежит вне репозитория, поэтому ts-node-dev не находит
+# tsconfig.json над собой и берёт дефолтные опции (module NodeNext) - сборка
+# падает с TS5109. Указываем конфиг сервера явно, как в test.sh: база при этом
+# открывается из текущего каталога (копия), а не из серверного - изоляция сохраняется.
+TS_NODE_PROJECT="${SERVER_DIR}/tsconfig.json" exec "${SERVER_DIR}/node_modules/.bin/ts-node-dev" --respawn --transpile-only "${SERVER_DIR}/src/index.ts"

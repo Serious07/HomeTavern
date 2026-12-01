@@ -613,9 +613,14 @@ async function main(): Promise<void> {
   const bcrypt = (await import('bcrypt')).default;
   const passwordHash = bcrypt.hashSync(PASSWORD, 10);
 
+  // Единственный пользователь установки - администратор. Это не косметика:
+  // LLMService при старте берёт активное подключение первого админа
+  // (llm.service.ts _loadActiveConnectionFromDB). Без admin сервер падает на
+  // .env (LLM_API_KEY/LLM_MODEL), а не на живой llm_connections, и весь контур
+  // B идёт не туда. Ключ подключения остаётся зашифрованным как в живой базе.
   const user = db
     .prepare(
-      `INSERT INTO users (username, email, password_hash, role) VALUES (?, ?, ?, 'user') RETURNING id`
+      `INSERT INTO users (username, email, password_hash, role) VALUES (?, ?, ?, 'admin') RETURNING id`
     )
     .get(LOGIN, `${LOGIN}@fixture.local`, passwordHash) as { id: number };
 
