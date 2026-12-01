@@ -182,6 +182,7 @@ export async function extractNextBatch(
       temperature: 0.2,
       maxTokens: settings.reasoning_budget_extractor + ANSWER_MARGIN_TOKENS,
       reasoningBudgetTokens: settings.reasoning_budget_extractor,
+      reasoning: settings.reasoning,
       signal: deadline.signal,
       onToken: options.onToken,
       onReasoning: options.onReasoning,

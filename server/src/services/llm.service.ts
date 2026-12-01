@@ -1068,6 +1068,15 @@ export class LLMService {
       topP?: number;
       thinkingControl?: string;
       reasoningEffort?: string;
+      /**
+       * Явное управление размышлением для этого вызова (вспомогательные проходы
+       * режима «Память»). undefined = как у подключения (this.reasoning).
+       * Явный false в режиме reasoning_effort дополнительно шлёт
+       * enable_thinking:false: отсутствие reasoning_effort у hybrid-моделей - это
+       * шаблонное размышление по умолчанию, а не выключенное (тот же принцип,
+       * что у выключенного Reasoning в переводе).
+       */
+      reasoning?: boolean;
     } = {}
   ): Record<string, any> {
     const body: Record<string, any> = {
@@ -1091,20 +1100,29 @@ export class LLMService {
     const effort = overrides.reasoningEffort ?? this.reasoningEffort ?? 'medium';
     const chatTemplateKwargs: Record<string, any> = {};
 
+    // Эффективное размышление этого вызова: подключение и вызывающая сторона
+    // (вспомогательный проход памяти) выключают его независимо, включить же
+    // поверх выключенного подключения override не может.
+    const reasoning = overrides.reasoning === false ? false : this.reasoning;
+
     if (thinkingControl === 'reasoning_effort') {
       // На выключенном reasoning ничего не отправляем: принудительное
       // enable_thinking:false на hybrid-thinking моделях и есть триггер
-      // вырожденного копирования предыдущего хода.
-      if (this.reasoning) {
+      // вырожденного копирования предыдущего хода. Исключение - явный
+      // выключатель вызывающей стороны (проходы памяти): там нужен именно
+      // выключенный thinking ради скорости, и enable_thinking:false уходит.
+      if (reasoning) {
         chatTemplateKwargs.reasoning_effort = effort;
         // llama.cpp/Strata читают reasoning_effort внутри chat_template_kwargs;
         // верхнеуровневое поле оставляем для провайдеров, которые понимают только его.
         body.reasoning_effort = effort;
+      } else if (overrides.reasoning === false) {
+        chatTemplateKwargs.enable_thinking = false;
       }
     } else if (thinkingControl === 'chat_template_kwargs') {
       // Историческое поведение: явный переключатель мышления
-      chatTemplateKwargs.enable_thinking = this.reasoning;
-      if (this.reasoning) {
+      chatTemplateKwargs.enable_thinking = reasoning;
+      if (reasoning) {
         body.reasoning_effort = effort;
       }
     }
@@ -2301,6 +2319,7 @@ export class LLMService {
         topP: options.topP,
         thinkingControl: options.thinkingControl,
         reasoningEffort: options.reasoningEffort,
+        reasoning: options.reasoning,
       }
     );
 
@@ -2308,7 +2327,8 @@ export class LLMService {
     // не попадает. Без него Strata уходит в размышление до упора в max_tokens и
     // возвращает пустой content ("reached max tokens while still thinking"), то
     // есть весь structured-output контракт превращается в ноль распарсенных ответов.
-    if (options.reasoningBudgetTokens && options.reasoningBudgetTokens > 0) {
+    // На явно выключенном размышлении бюджета нет: thinking не генерируется вовсе.
+    if (options.reasoning !== false && options.reasoningBudgetTokens && options.reasoningBudgetTokens > 0) {
       body.reasoning_budget_tokens = options.reasoningBudgetTokens;
     }
 
@@ -2366,6 +2386,13 @@ export interface AuxGenerationOptions {
   onUsage?: (usage: any) => void;
   /** Потолок размышления (Strata: reasoning_budget_tokens). max_tokens обязан быть больше. */
   reasoningBudgetTokens?: number;
+  /**
+   * Размышление этого вспомогательного прохода (настройка memory_reasoning).
+   * false = thinking выключается полностью (без reasoning_effort и бюджета,
+   * hybrid-моделям уходит enable_thinking:false); undefined/true = как у
+   * активного подключения. Включить поверх выключенного подключения нельзя.
+   */
+  reasoning?: boolean;
   /** 'reasoning_effort' | 'chat_template_kwargs' | иное значение = размышление не трогать. */
   thinkingControl?: string;
   reasoningEffort?: string;

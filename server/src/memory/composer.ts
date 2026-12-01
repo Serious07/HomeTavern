@@ -332,6 +332,7 @@ export async function composeMemory(
           temperature: 0,
           maxTokens: settings.composer_max_tokens + ANSWER_MARGIN_TOKENS,
           reasoningBudgetTokens: settings.reasoning_budget_composer,
+          reasoning: settings.reasoning,
           signal: deadline.signal,
           onToken: options.onToken,
           onUsage: (raw: any) => {

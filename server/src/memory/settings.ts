@@ -32,6 +32,13 @@ export interface MemorySettings {
   reasoning_budget_composer: number;
   reasoning_budget_extractor: number;
   reasoning_budget_merge: number;
+  /**
+   * Разрешить размышление (thinking) во всех вспомогательных проходах памяти
+   * (посев, экстрактор, композер). false = модель отвечает сразу без thinking:
+   * генерация заметно быстрее, качество извлечения чуть ниже. По принципу
+   * настройки «Reasoning» у перевода (translation_llm_reasoning).
+   */
+  reasoning: boolean;
   /** Только для тестов: в бою лок сида остаётся ручным (§5.3). */
   seed_auto_lock: boolean;
 }
@@ -67,6 +74,7 @@ export const MEMORY_SETTINGS_DEFAULTS: MemorySettings = {
   reasoning_budget_composer: 1024,
   reasoning_budget_extractor: 8192,
   reasoning_budget_merge: 8192,
+  reasoning: true,
   seed_auto_lock: false,
 };
 

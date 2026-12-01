@@ -1734,7 +1734,9 @@ const ChatPage: React.FC = () => {
               </span>
             </div>
             {(memoryWorker.busy || memoryWorker.tail) && memoryWorker.tail && (
-              <div className="mt-1 max-h-16 overflow-hidden text-xs text-gray-400 font-mono whitespace-pre-wrap break-words">
+              // justify-end прижимает хвост к нижнему краю: новые токены всегда
+              // видны снизу, старые строки уходят за верхнюю границу (overflow clip).
+              <div className="mt-1 max-h-16 overflow-hidden flex flex-col justify-end text-xs text-gray-400 font-mono whitespace-pre-wrap break-words">
                 {memoryWorker.tail}
               </div>
             )}

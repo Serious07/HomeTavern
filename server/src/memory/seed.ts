@@ -199,6 +199,7 @@ export async function buildSeed(
         // упирается в max_tokens в середине thinking и отдаёт пустой content.
         maxTokens: settings.reasoning_budget_merge + ANSWER_MARGIN_TOKENS,
         reasoningBudgetTokens: settings.reasoning_budget_merge,
+        reasoning: settings.reasoning,
         signal: deadline.signal,
         onToken: options.onToken,
         onReasoning: options.onReasoning,

@@ -783,6 +783,41 @@ const SettingsPage: React.FC = () => {
                     );
                   })()}
 
+                  {(() => {
+                    const row = memorySettings.find((s) => s.key === 'memory_reasoning');
+                    if (!row) return null;
+                    const reasoningOn = row.value !== false && row.value !== 'false';
+                    return (
+                      <div className="flex items-center justify-between gap-4">
+                        <div>
+                          <p className="text-gray-300 font-medium">Reasoning (размышления модели)</p>
+                          <p className="text-sm text-gray-400 mt-1">
+                            Использовать размышления модели во всех проходах памяти (посев, извлечение,
+                            подбор). Отключение ускоряет генерацию: модель отвечает сразу, без «мыслей».
+                          </p>
+                          {memorySavedKey === 'memory_reasoning' && (
+                            <p className="text-xs text-emerald-400 mt-1">сохранено</p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void saveMemorySetting('memory_reasoning', !reasoningOn)}
+                          className={`${
+                            reasoningOn ? 'bg-blue-600' : 'bg-gray-400'
+                          } relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full p-0.5 transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 focus:ring-offset-gray-900`}
+                          role="switch"
+                          aria-checked={reasoningOn}
+                        >
+                          <span
+                            className={`${
+                              reasoningOn ? 'translate-x-5' : 'translate-x-0'
+                            } inline-block h-6 w-6 transform rounded-full bg-white shadow transition duration-200 ease-in-out`}
+                          />
+                        </button>
+                      </div>
+                    );
+                  })()}
+
                   <div className="grid gap-4 sm:grid-cols-2">
                     {MEMORY_ROWS.map((row) => {
                       const found = memorySettings.find((s) => s.key === row.key);
