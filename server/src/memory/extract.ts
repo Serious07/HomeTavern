@@ -1,0 +1,412 @@
+/**
+ * Фоновая запись в память (§8).
+ *
+ * Ключевое разграничение (§8.1.1): **область** извлечения - сообщения после
+ * `memory_last_message_id`, **контекст** - окно перед границей, помеченное как
+ * «уже извлечено». Иначе одно сообщение попадает в область по десять раз, а
+ * лента наполняется копиями одного факта.
+ *
+ * Область всегда отрезается по паре реплик (user + assistant), чтобы не
+ * обрывать сцену на середине реплики персонажа.
+ */
+
+import db from '../config/database';
+import { llmService } from '../services/llm.service';
+import { parseExtractionOutput, ParsedExtraction } from './contracts';
+import { memoryChat, memoryEntities, memoryEvents, memoryFacts, memoryLinks, MemoryEntity } from './repository';
+import { getMemorySettings } from './settings';
+import { extractionInstruction } from './prompts';
+import { buildNameDictionary, refreshProjection, resolveEntityName } from './resolver';
+
+export interface ExtractionOutcome {
+  chatId: number;
+  processedFromId: number | null;
+  processedToId: number | null;
+  processedMessages: number;
+  entitiesCreated: number;
+  factsAppended: number;
+  linksAdded: number;
+  eventsAdded: number;
+  ambiguous: Array<{ name: string; reason: string }>;
+  rejectedLines: string[];
+  foreignMessageIds: number[];
+  parseOk: boolean;
+  parseErrors: string[];
+  skippedReason: string | null;
+  elapsedMs: number;
+  usage: { promptTokens: number | null; completionTokens: number | null; reasoningTokens: number | null };
+}
+
+interface MessageRow {
+  id: number;
+  role: string;
+  content: string;
+}
+
+const messageText = (row: MessageRow): string => row.content;
+
+function readAfter(chatId: number, afterId: number, limit: number): MessageRow[] {
+  return db
+    .prepare(
+      `SELECT id, role, content FROM messages
+       WHERE chat_id = ? AND id > ? AND hidden = 0 ORDER BY id ASC LIMIT ?`
+    )
+    .all(chatId, afterId, limit) as MessageRow[];
+}
+
+function readWindowBefore(chatId: number, beforeId: number, limit: number): MessageRow[] {
+  const rows = db
+    .prepare(
+      `SELECT id, role, content FROM messages
+       WHERE chat_id = ? AND id < ? AND hidden = 0 ORDER BY id DESC LIMIT ?`
+    )
+    .all(chatId, beforeId, limit) as MessageRow[];
+  return rows.reverse();
+}
+
+/**
+ * Область не должна обрываться на середине сцены: режем по границе пары,
+ * но не дальше запрошенного числа пар.
+ */
+function trimToWholePairs(rows: MessageRow[], maxRows: number): MessageRow[] {
+  const bounded = rows.slice(0, maxRows);
+  if (bounded.length < 2) return bounded;
+
+  const last = bounded[bounded.length - 1];
+  if (last.role === 'user' && rows.length > bounded.length) {
+    const next = rows[bounded.length];
+    if (next.role === 'assistant') bounded.push(next);
+  }
+  return bounded;
+}
+
+const renderMessages = (rows: MessageRow[], maxCharsPerMessage: number): string =>
+  rows
+    .map((row) => {
+      const who = row.role === 'user' ? 'ГГ' : 'персонаж';
+      const text = messageText(row).slice(0, maxCharsPerMessage);
+      return `[${row.id}] ${who}: ${text}`;
+    })
+    .join('\n');
+
+export async function extractNextBatch(
+  chatId: number,
+  userId: number,
+  options: { signal?: AbortSignal; onToken?: (token: string) => void; maxCharsPerMessage?: number } = {}
+): Promise<ExtractionOutcome> {
+  const startedAt = Date.now();
+  const settings = getMemorySettings(userId);
+  const chat = memoryChat.state(chatId);
+
+  const empty: ExtractionOutcome = {
+    chatId,
+    processedFromId: null,
+    processedToId: null,
+    processedMessages: 0,
+    entitiesCreated: 0,
+    factsAppended: 0,
+    linksAdded: 0,
+    eventsAdded: 0,
+    ambiguous: [],
+    rejectedLines: [],
+    foreignMessageIds: [],
+    parseOk: true,
+    parseErrors: [],
+    skippedReason: null,
+    elapsedMs: 0,
+    usage: { promptTokens: null, completionTokens: null, reasoningTokens: null },
+  };
+
+  if (!chat) return { ...empty, skippedReason: 'нет чата', elapsedMs: Date.now() - startedAt };
+
+  const afterId = chat.memory_last_message_id ?? 0;
+  const wanted = Math.max(2, settings.extract_batch_pairs * 2);
+  const fetched = readAfter(chatId, afterId, wanted + 4);
+
+  if (fetched.length === 0) {
+    return { ...empty, skippedReason: 'новых сообщений нет', elapsedMs: Date.now() - startedAt };
+  }
+
+  const region = trimToWholePairs(fetched, wanted);
+  const regionChars = region.reduce((sum, row) => sum + messageText(row).length, 0);
+
+  if (regionChars < settings.extract_min_chars) {
+    // Служебная реплика («продолжай», «...») не порождает вызов вообще (§8.1),
+    // но сдвигает прогресс: иначе она будет висячать в области вечно.
+    const lastId = region[region.length - 1].id;
+    memoryChat.setLastMessageId(chatId, lastId);
+    return {
+      ...empty,
+      processedFromId: region[0].id,
+      processedToId: lastId,
+      processedMessages: region.length,
+      skippedReason: `реплики короче порога ${settings.extract_min_chars} символов`,
+      elapsedMs: Date.now() - startedAt,
+    };
+  }
+
+  const context = readWindowBefore(chatId, region[0].id, 10);
+  const whitelist = new Set<number>([...context, ...region].map((row) => row.id));
+
+  const prompt = `${extractionInstruction(buildNameDictionary(chatId))}
+
+КОНТЕКСТ (уже извлечено, не повторяй эти факты):
+${context.length ? renderMessages(context, 300) : '(нет)'}
+
+ОТРЕЗОК (извлеки только отсюда):
+${renderMessages(region, options.maxCharsPerMessage ?? 700)}
+
+После каждого факта, связи и события - номера сообщений в квадратных скобках из текста выше.`;
+
+  const usage = { promptTokens: null as number | null, completionTokens: null as number | null, reasoningTokens: null as number | null };
+
+  const answer = await llmService.generateFromPrompt(prompt, {
+    temperature: 0.2,
+    maxTokens: 2000,
+    reasoningBudgetTokens: settings.reasoning_budget_extractor,
+    signal: options.signal,
+    onToken: options.onToken,
+    onUsage: (raw: any) => {
+      usage.promptTokens = raw?.prompt_tokens ?? null;
+      usage.completionTokens = raw?.completion_tokens ?? null;
+      usage.reasoningTokens = raw?.completion_tokens_details?.reasoning_tokens ?? null;
+    },
+  });
+
+  const parsed: ParsedExtraction = parseExtractionOutput(answer);
+  const outcome: ExtractionOutcome = {
+    ...empty,
+    processedFromId: region[0].id,
+    processedToId: region[region.length - 1].id,
+    processedMessages: region.length,
+    rejectedLines: parsed.rejectedLines,
+    parseOk: parsed.ok,
+    parseErrors: parsed.missingSections,
+    usage,
+  };
+
+  const touched = new Set<number>();
+  const hero = ensureHero(chatId, outcome);
+
+  for (const entity of parsed.entities) {
+    const result = memoryEntities.upsert({
+      chatId,
+      kind: entity.kind,
+      name: entity.name,
+      aliases: entity.aliases,
+      brief: entity.descriptor,
+      firstSeenMessageId: outcome.processedFromId,
+      lastSeenMessageId: outcome.processedToId,
+    });
+    if (result.created) outcome.entitiesCreated += 1;
+    touched.add(result.entity.id);
+  }
+
+  for (const fact of parsed.facts) {
+    const resolved = resolve(chatId, fact.entityName, fact.entityKind, outcome);
+    if (!resolved) continue;
+    const ids = keepWhitelisted(fact.messageIds, whitelist, outcome);
+    memoryFacts.append({
+      chatId,
+      entityId: resolved.id,
+      kind: fact.slot || 'state',
+      text: fact.text,
+      messageIds: ids.length ? ids : [outcome.processedToId!],
+      asOfMessageId: ids.length ? Math.max(...ids) : outcome.processedToId,
+    });
+    outcome.factsAppended += 1;
+    touched.add(resolved.id);
+  }
+
+  for (const link of parsed.links) {
+    const from = resolve(chatId, link.from, undefined, outcome);
+    const to = resolve(chatId, link.to, undefined, outcome);
+    if (!from || !to || from.id === to.id) continue;
+    const ids = keepWhitelisted(link.messageIds, whitelist, outcome);
+    const asOf = ids.length ? Math.max(...ids) : outcome.processedToId!;
+    memoryLinks.add({ chatId, fromEntityId: from.id, toEntityId: to.id, kind: link.kind || 'knows', asOfMessageId: asOf });
+    outcome.linksAdded += 1;
+    touched.add(from.id).add(to.id);
+  }
+
+  for (const event of parsed.events) {
+    const ids = keepWhitelisted(event.messageIds, whitelist, outcome);
+    const asOf = ids.length ? Math.max(...ids) : outcome.processedToId!;
+    // Раздел СОБЫТИЕ (§11) участников не несёт: имена персонажей в событии
+    // дописывает экстрактор следующего прохода или человек в редакторе памяти.
+    const participants: number[] = [];
+
+    memoryEvents.add({
+      chatId,
+      title: event.title,
+      whenLabel: event.whenLabel || undefined,
+      leadUp: event.leadUp || undefined,
+      outcome: event.outcome || undefined,
+      participantIds: participants,
+      asOfMessageId: asOf,
+      messageIds: ids.length ? ids : [asOf],
+    });
+    outcome.eventsAdded += 1;
+  }
+
+  for (const heroState of parsed.heroState) {
+    memoryFacts.append({
+      chatId,
+      entityId: hero.id,
+      kind: heroState.slot || 'goal',
+      text: heroState.text,
+      messageIds: [outcome.processedToId!],
+      asOfMessageId: outcome.processedToId,
+    });
+    outcome.factsAppended += 1;
+    touched.add(hero.id);
+  }
+
+  refreshProjection(chatId, [...touched]);
+
+  memoryChat.setLastMessageId(chatId, outcome.processedToId!);
+
+  outcome.elapsedMs = Date.now() - startedAt;
+  return outcome;
+}
+
+function ensureHero(chatId: number, outcome: ExtractionOutcome): MemoryEntity {
+  const existing = memoryEntities.list(chatId, { kind: 'hero', limit: 5 })[0];
+  if (existing) return existing;
+  const created = memoryEntities.upsert({
+    chatId,
+    kind: 'hero',
+    name: 'ГГ',
+    brief: 'главный герой',
+    source: 'card',
+    firstSeenMessageId: outcome.processedFromId ?? undefined,
+    lastSeenMessageId: outcome.processedToId ?? undefined,
+  });
+  outcome.entitiesCreated += created.created ? 1 : 0;
+  return created.entity;
+}
+
+function keepWhitelisted(ids: number[], whitelist: Set<number>, outcome: ExtractionOutcome): number[] {
+  const kept: number[] = [];
+  for (const id of ids) {
+    if (whitelist.has(id)) kept.push(id);
+    else if (!outcome.foreignMessageIds.includes(id)) outcome.foreignMessageIds.push(id);
+  }
+  return kept;
+}
+
+function resolve(
+  chatId: number,
+  name: string,
+  kind: string | undefined,
+  outcome: ExtractionOutcome
+): MemoryEntity | null {
+  const resolution = resolveEntityName(chatId, name, kind as any);
+
+  if (resolution.status === 'resolved') return resolution.entity;
+
+  if (resolution.status === 'ambiguous') {
+    outcome.ambiguous.push({
+      name,
+      reason: `кандидатов: ${resolution.candidates.map((candidate) => candidate.name).join(', ')}`,
+    });
+    return null;
+  }
+
+  // Имени нет в словаре и в переписке: создавать сущность по одному упоминанию
+  // в факте нельзя - это и есть источник дублей (§8.2).
+  outcome.ambiguous.push({ name, reason: 'нет в словаре и не заведена через раздел СУЩНОСТИ' });
+  return null;
+}
+
+export interface BackfillProgress {
+  batches: number;
+  processedMessages: number;
+  factsAppended: number;
+  ambiguous: number;
+  caughtUp: boolean;
+  stoppedReason: string;
+  elapsedMs: number;
+}
+
+/**
+ * Догонка ленты (§19.5, DECIDED-BY-AGENT): сначала последние `recent` сообщений,
+ * чтобы режим заговорил за минуты, затем хронологически от начала. Между batch
+ * - проверочная точка: очередь снимает задачу с выполнения, если пользователь
+ * начал отвечать (§12).
+ */
+export async function backfillChat(
+  chatId: number,
+  userId: number,
+  options: {
+    recentFirst?: number;
+    maxBatches?: number;
+    budgetMs?: number;
+    shouldStop?: () => boolean;
+    onProgress?: (progress: BackfillProgress) => void;
+    signal?: AbortSignal;
+  } = {}
+): Promise<BackfillProgress> {
+  const startedAt = Date.now();
+  const settings = getMemorySettings(userId);
+  const budgetMs = options.budgetMs ?? 30 * 60_000;
+  const maxBatches = options.maxBatches ?? 1000;
+
+  const progress: BackfillProgress = {
+    batches: 0,
+    processedMessages: 0,
+    factsAppended: 0,
+    ambiguous: 0,
+    caughtUp: false,
+    stoppedReason: '',
+    elapsedMs: 0,
+  };
+
+  if (options.recentFirst) {
+    const bounds = db
+      .prepare('SELECT MIN(id) AS firstId, MAX(id) AS lastId FROM messages WHERE chat_id = ? AND hidden = 0')
+      .get(chatId) as { firstId: number | null; lastId: number | null };
+    if (bounds.lastId && bounds.firstId) {
+      const chat = memoryChat.state(chatId);
+      if ((chat?.memory_last_message_id ?? 0) === 0) {
+        const startId = Math.max(bounds.firstId - 1, bounds.lastId - options.recentFirst);
+        db.prepare('UPDATE chats SET memory_last_message_id = ? WHERE id = ?').run(startId, chatId);
+      }
+    }
+  }
+
+  while (progress.batches < maxBatches) {
+    if (options.shouldStop?.()) {
+      progress.stoppedReason = 'preempted';
+      break;
+    }
+    if (Date.now() - startedAt > budgetMs) {
+      progress.stoppedReason = 'budget';
+      break;
+    }
+
+    const outcome = await extractNextBatch(chatId, userId, { signal: options.signal });
+    if (outcome.skippedReason === 'новых сообщений нет') {
+      progress.caughtUp = true;
+      progress.stoppedReason = 'caught up';
+      break;
+    }
+
+    progress.batches += 1;
+    progress.processedMessages += outcome.processedMessages;
+    progress.factsAppended += outcome.factsAppended;
+    progress.ambiguous += outcome.ambiguous.length;
+    progress.elapsedMs = Date.now() - startedAt;
+    options.onProgress?.(progress);
+
+    if (outcome.processedMessages === 0) {
+      progress.stoppedReason = 'нет продвижения';
+      break;
+    }
+  }
+
+  if (!progress.stoppedReason) progress.stoppedReason = `упёрлись в maxBatches=${maxBatches}`;
+  progress.elapsedMs = Date.now() - startedAt;
+  void settings;
+  return progress;
+}

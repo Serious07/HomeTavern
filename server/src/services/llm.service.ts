@@ -1679,13 +1679,14 @@ export class LLMService {
      * @param preFilteredHistory - Optional pre-filtered history (last user message already removed)
      * @returns Асинхронный итератор с чанками (reasoning_token и content_token)
      */
-    async *generateStream(
+     async *generateStream(
       userId: number,
       chatId: number,
       userMessage: string,
       abortSignal?: AbortSignal,
       timingContext?: StreamTimingContext,
-      preFilteredHistory?: any[]
+      preFilteredHistory?: any[],
+      memoryAssembly?: MemoryStreamAssembly
     ): AsyncGenerator<StreamChunk> {
     // ============================================================================
     // 🔍 РАННЕЕ ЛОГИРОВАНИЕ — САМОЕ ПЕРВОЕ что срабатывает в generateStream
@@ -1699,79 +1700,95 @@ export class LLMService {
     let lastUsage: Usage | undefined;
 
     try {
-      console.log(`[LLMService.generateStream] Getting chat context...`);
-      
-      // Получаем контекст чата
-      const context = await this.getChatContext(userId, chatId);
-      if (!context) {
-        throw new Error('Chat context not found');
-      }
+      let messages: LLMMessage[];
 
-      const { character, heroProfile, heroName, historyMessages } = context;
-      
-      // Если передана предварительно отфильтрованная история (без последнего user сообщения),
-      // используем её вместо полной истории из БД
-      const effectiveHistoryFromProvider = preFilteredHistory !== undefined 
-        ? preFilteredHistory 
-        : historyMessages;
-
-      // Debug: логирование текущего сообщения перед отправкой в LLM
-      console.log('[LLMService] Current user message to LLM:', userMessage.substring(0, 100));
-      console.log('[LLMService] Hero name:', heroName);
-      console.log('[LLMService] Hero profile:', heroProfile);
-
-      // Получаем сжатые блоки для чата
-      const compressedBlocks = chatBlockRepository.getBlocksByChatId(chatId);
-      
       // HomeTavern больше не ограничивает max_tokens.
       // Значение из активного подключения в БД/UI отправляется провайдеру как есть.
       const effectiveMaxOutput = this.maxTokens;
-      console.log(`[LLMService] Provider-managed limits: using max_tokens from active connection = ${effectiveMaxOutput}`);
-      
-      // Используем передную историю (без последнего user сообщения и без сжатых блоков)
-      // ВАЖНО: effectiveHistoryFromProvider уже без последнего user сообщения от роута
-      let finalHistoryForFormatting = effectiveHistoryFromProvider;
-      
-      if (compressedBlocks && compressedBlocks.length > 0) {
-        // Сжатие уже используется — фильтруем только сообщения, не входящие в сжатые блоки
-        // ВАЖНО: сохраняем start_message_id каждого блока, чтобы formatMessagesForQwenInternal
-        // мог добавить summary для сжатого блока
-        const compressedMsgIds = new Set<number>();
-        const startMessageIds = new Set<number>();
-        for (const block of compressedBlocks) {
-          const messageIds = JSON.parse(block.original_message_ids || '[]') as number[];
-          messageIds.forEach(id => compressedMsgIds.add(id));
-          // Сохраняем start_message_id отдельно (проверяем на null)
-          if (block.start_message_id !== null) {
-            startMessageIds.add(block.start_message_id);
-          }
+
+      if (memoryAssembly && memoryAssembly.messages.length) {
+        // Режим «Память»: промпт собран вызывающей стороной (сид + [ПАМЯТЬ] +
+        // окно). Вся остальная часть метода - нормализация ролей, защита от
+        // повторов, сэмплирование, метрики - общая с полным режимом, иначе
+        // режим жил бы в отдельном мире и разъезжался бы с каждым фиксом.
+        messages = memoryAssembly.messages;
+        console.log(
+          `[LLMService.generateStream] memory assembly: chat=${chatId}, ` +
+            `plan=${memoryAssembly.planId ?? 'нет'}, сообщений ${messages.length}`
+        );
+      } else {
+        console.log(`[LLMService.generateStream] Getting chat context...`);
+
+        // Получаем контекст чата
+        const context = await this.getChatContext(userId, chatId);
+        if (!context) {
+          throw new Error('Chat context not found');
         }
-        // Фильтруем: исключаем сообщения из сжатых блоков, НО сохраняем start_message_id
-        finalHistoryForFormatting = effectiveHistoryFromProvider.filter((m: any) => !compressedMsgIds.has(m.id) || m.hidden || startMessageIds.has(m.id));
-        console.log(`[LLMService] Using compressed history: ${finalHistoryForFormatting.length} messages (${compressedBlocks.length} blocks compressed)`);
+
+        const { character, heroProfile, heroName, historyMessages } = context;
+
+        // Если передана предварительно отфильтрованная история (без последнего user сообщения),
+        // используем её вместо полной истории из БД
+        const effectiveHistoryFromProvider = preFilteredHistory !== undefined 
+          ? preFilteredHistory 
+          : historyMessages;
+
+        // Debug: логирование текущего сообщения перед отправкой в LLM
+        console.log('[LLMService] Current user message to LLM:', userMessage.substring(0, 100));
+        console.log('[LLMService] Hero name:', heroName);
+        console.log('[LLMService] Hero profile:', heroProfile);
+
+        // Получаем сжатые блоки для чата
+        const compressedBlocks = chatBlockRepository.getBlocksByChatId(chatId);
+
+        console.log(`[LLMService] Provider-managed limits: using max_tokens from active connection = ${effectiveMaxOutput}`);
+
+        // Используем передную историю (без последнего user сообщения и без сжатых блоков)
+        // ВАЖНО: effectiveHistoryFromProvider уже без последнего user сообщения от роута
+        let finalHistoryForFormatting = effectiveHistoryFromProvider;
+
+        if (compressedBlocks && compressedBlocks.length > 0) {
+          // Сжатие уже используется — фильтруем только сообщения, не входящие в сжатые блоки
+          // ВАЖНО: сохраняем start_message_id каждого блока, чтобы formatMessagesForQwenInternal
+          // мог добавить summary для сжатого блока
+          const compressedMsgIds = new Set<number>();
+          const startMessageIds = new Set<number>();
+          for (const block of compressedBlocks) {
+            const messageIds = JSON.parse(block.original_message_ids || '[]') as number[];
+            messageIds.forEach(id => compressedMsgIds.add(id));
+            // Сохраняем start_message_id отдельно (проверяем на null)
+            if (block.start_message_id !== null) {
+              startMessageIds.add(block.start_message_id);
+            }
+          }
+          // Фильтруем: исключаем сообщения из сжатых блоков, НО сохраняем start_message_id
+          finalHistoryForFormatting = effectiveHistoryFromProvider.filter((m: any) => !compressedMsgIds.has(m.id) || m.hidden || startMessageIds.has(m.id));
+          console.log(`[LLMService] Using compressed history: ${finalHistoryForFormatting.length} messages (${compressedBlocks.length} blocks compressed)`);
+        }
+
+        // Формируем историю сообщений для Qwen 3.5 с учётом сжатых блоков
+        // ВАЖНО: используем finalHistoryForFormatting (который уже без последнего user сообщения и без сжатых),
+        // а formatMessagesForQwen сам добавит currentMessage в конец через параметр userMessage
+        messages = compressedBlocks && compressedBlocks.length > 0
+          ? formatMessagesForQwenWithCompression(
+              userId,
+              character,
+              heroProfile,
+              heroName,
+              finalHistoryForFormatting,
+              userMessage,
+              compressedBlocks
+            )
+          : formatMessagesForQwen(
+              userId,
+              character,
+              heroProfile,
+              heroName,
+              finalHistoryForFormatting,
+              userMessage
+            );
       }
-      
-      // Формируем историю сообщений для Qwen 3.5 с учётом сжатых блоков
-      // ВАЖНО: используем finalHistoryForFormatting (который уже без последнего user сообщения и без сжатых),
-      // а formatMessagesForQwen сам добавит currentMessage в конец через параметр userMessage
-      let messages = compressedBlocks && compressedBlocks.length > 0
-        ? formatMessagesForQwenWithCompression(
-            userId,
-            character,
-            heroProfile,
-            heroName,
-            finalHistoryForFormatting,
-            userMessage,
-            compressedBlocks
-          )
-        : formatMessagesForQwen(
-            userId,
-            character,
-            heroProfile,
-            heroName,
-            finalHistoryForFormatting,
-            userMessage
-          );
+
 
       // Apply strict role alternation normalization for models that require it
       // (e.g., Magnum-v4) — merges consecutive same-role messages
@@ -2335,6 +2352,17 @@ export interface AuxGenerationOptions {
   thinkingControl?: string;
   reasoningEffort?: string;
   stop?: string[];
+}
+
+/**
+ * Сборка промпта для memory-режима (§4). Вызывающая сторона (memory-ветка
+ * роута) приносит готовые сообщения: сид + `[ПАМЯТЬ]` + окно + текущее
+ * сообщение. Всё, что идёт после сборки, - общее с полным режимом.
+ */
+export interface MemoryStreamAssembly {
+  messages: LLMMessage[];
+  /** id строки из memory_plans: по нему панель «Контекст этого ответа» всё и показывает. */
+  planId?: number | null;
 }
 
 export const llmService = new LLMService();
