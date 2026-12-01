@@ -46,6 +46,19 @@ export interface ParsedHeroState {
 }
 
 /**
+ * Правка уже заведенной сущности: «незнакомка» перестала быть безымянной,
+ * кузнец лишился руки. Отдельная секция (а не плюс в СУЩНОСТИ) нужна затем,
+ * чтобы у модели был честный способ обновлять запись, не заводя дубль: прежний
+ * запрет «не повторяй то, что уже в словаре» глушил любые обновления.
+ */
+export interface ParsedEntityUpdate {
+  name: string;
+  descriptor: string;
+  aliases: string[];
+  messageIds: number[];
+}
+
+/**
  * Заявление об идентичности (§8.2.4): «тот же, что раньше был безымянным».
  * oldName - как записано в словаре (например, «незнакомка»), newName - как её
  * назвали в отрезке. Разрешает авто-переименование только при якоре из
@@ -59,6 +72,7 @@ export interface ParsedIdentity {
 
 export interface ParsedExtraction {
   entities: ParsedEntity[];
+  updates: ParsedEntityUpdate[];
   identities: ParsedIdentity[];
   facts: ParsedFact[];
   links: ParsedLink[];
@@ -94,17 +108,32 @@ export interface SanitizedPlan {
 
 export const SECTION_KEYS = {
   entities: 'СУЩНОСТИ',
+  updates: 'ОБНОВЛЕНИЯ',
   identities: 'ИДЕНТИЧНОСТЬ',
   facts: 'ФАКТЫ',
   links: 'СВЯЗИ',
-  event: 'СОБЫТИЕ',
+  event: 'СОБЫТИЯ',
   heroState: 'СОСТОЯНИЕ ГГ',
 } as const;
 
 /**
- * Секции, отсутствие которых считается нарушением формата. ИДЕНТИЧНОСТЬ
- * опциональна: в отрезке мог не представиться никто, и её отсутствие не повод
-    помечать вывод сломанным.
+ * Написание заголовков модель меняет от прогона к прогону (единственное число
+ * вместо множественного). Разбор принимает канон и эти варианты, приводя их к
+ * канону: иначе раздел считается отсутствующим и его содержимое теряется.
+ */
+const SECTION_ALIASES: Record<string, string> = {
+  СОБЫТИЕ: SECTION_KEYS.event,
+  ХРОНОЛОГИЯ: SECTION_KEYS.event,
+  ОБНОВЛЕНИЕ: SECTION_KEYS.updates,
+  ДЕСКРИПТОРЫ: SECTION_KEYS.updates,
+  КОГО: SECTION_KEYS.entities,
+};
+
+/**
+ * Секции, отсутствие которых считается нарушением формата. ИДЕНТИЧНОСТЬ и
+ * ОБНОВЛЕНИЯ опциональны: в отрезке мог не представиться никто и могла не
+ * измениться суть ни одной записи, - и то, и другое не повод помечать вывод
+ * сломанным.
  */
 export const REQUIRED_SECTION_KEYS: string[] = [
   SECTION_KEYS.entities,
@@ -167,7 +196,7 @@ export function splitSections(text: string): Map<string, string[]> {
     const line = rawLine.trim();
     const keyMatch = /^([А-ЯЁA-Z][А-ЯЁA-Z ]{2,})\s*:?\s*$/.exec(line.toUpperCase());
     if (keyMatch && isKnownKey(keyMatch[1].trim())) {
-      current = keyMatch[1].trim();
+      current = canonicalKey(keyMatch[1].trim());
       if (!sections.has(current)) sections.set(current, []);
       continue;
     }
@@ -180,7 +209,12 @@ export function splitSections(text: string): Map<string, string[]> {
 
 function isKnownKey(key: string): boolean {
   const known = Object.values(SECTION_KEYS) as string[];
-  return known.includes(key);
+  return known.includes(key) || key in SECTION_ALIASES;
+}
+
+/** Вариант написания -> канонический заголовок раздела. */
+function canonicalKey(key: string): string {
+  return SECTION_ALIASES[key] ?? key;
 }
 
 /** Снимает ```-обёртку, BOM и неразрывные пробелы. */
@@ -264,6 +298,33 @@ function parseEntityLine(line: string, defaultKind: EntityKind = 'npc'): ParsedE
       fields.get('описание') ||
       fields.get('descriptor') ||
       bare.join(' | '),
+  };
+}
+
+/**
+ * Строка раздела ОБНОВЛЕНИЯ: «- незнакомка | дескриптор: Марта, дочь кузнеца |
+ * сообщения: 119». Имя обязательно, остальное факультативно: пустой дескриптор
+ * не затирает записанный (сервер подхватывает только непустые значения).
+ */
+function parseEntityUpdateLine(line: string): ParsedEntityUpdate | null {
+  const body = stripBullet(line);
+  if (!body) return null;
+  const { head, bare, fields } = splitFields(body);
+  if (!head) return null;
+
+  const name = head.replace(/^["«](.+?)["»]$/, '$1').trim();
+  if (!name) return null;
+
+  return {
+    name,
+    descriptor:
+      fields.get('дескриптор') ||
+      fields.get('описание') ||
+      fields.get('descriptor') ||
+      fields.get('brief') ||
+      bare.filter((part) => !REF_LIKE.test(part)).join(' | '),
+    aliases: parseAliases(fields.get('алиасы') || fields.get('aliases')),
+    messageIds: parseMessageRefs(getRefValue(fields) || bare.filter((part) => REF_LIKE.test(part)).join(', ')),
   };
 }
 
@@ -404,6 +465,13 @@ export function parseExtractionOutput(text: string): ParsedExtraction {
     if (stripBullet(l) && !parseEntityLine(l)) rejectedLines.push(l);
   });
 
+  const updates = (sections.get(SECTION_KEYS.updates) ?? [])
+    .map((l) => parseEntityUpdateLine(l))
+    .filter((u): u is ParsedEntityUpdate => u !== null);
+  (sections.get(SECTION_KEYS.updates) ?? []).forEach((l) => {
+    if (stripBullet(l) && !parseEntityUpdateLine(l)) rejectedLines.push(l);
+  });
+
   const identities = (sections.get(SECTION_KEYS.identities) ?? [])
     .map((l) => parseIdentityLine(l))
     .filter((i): i is ParsedIdentity => i !== null);
@@ -442,10 +510,10 @@ export function parseExtractionOutput(text: string): ParsedExtraction {
   const missingSections = REQUIRED_SECTION_KEYS.filter((k) => !sections.has(k));
 
   const gotAnything =
-    entities.length + identities.length + facts.length + links.length + events.length + heroState.length > 0;
+    entities.length + updates.length + identities.length + facts.length + links.length + events.length + heroState.length > 0;
   const ok = gotAnything && rejectedLines.length === 0;
 
-  return { entities, identities, facts, links, events, heroState, rejectedLines, missingSections, ok };
+  return { entities, updates, identities, facts, links, events, heroState, rejectedLines, missingSections, ok };
 }
 
 /** Разбор вывода засеивателя: только секция СУЩНОСТИ. */

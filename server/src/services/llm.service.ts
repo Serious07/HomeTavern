@@ -661,6 +661,28 @@ export function formatMessagesForQwenWithCompression(
   );
 }
 
+const LLM_TRANSPORT_TIMEOUT_DEFAULT_MS = 3_600_000; // 60 минут
+/** Нижняя граница: меньше 10 минут вспомогательный проход не живёт в принципе. */
+const LLM_TRANSPORT_TIMEOUT_MIN_MS = 600_000;
+
+/**
+ * Потолок одного HTTP-запроса к эндпоинту, мс (`LLM_REQUEST_TIMEOUT_MS`).
+ *
+ * Раньше было жёстко 900000 (15 минут) и это резало вспомогательные проходы
+ * режима «Память»: посев мира и батч экстрактора на reasoning 8192 укладываются
+ * в 5-15 минут только на быстрой модели, на медленной - не успевают вовсе, и
+ * задача падала с `Request timeout`, не успев сформировать ответ. Теперь
+ * транспортный потолок заметно больше дефолтного (60 минут) и настраивается
+ * окружением; режим при этом сам себе ставит дедлайн покороче (см.
+ * `memory/deadline.ts` и настройку `memory_aux_timeout_ms`), чтобы вечный запой
+ * одного вызова не был нормой.
+ */
+export function llmTransportTimeoutMs(): number {
+  const raw = Number(process.env.LLM_REQUEST_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw >= LLM_TRANSPORT_TIMEOUT_MIN_MS) return Math.floor(raw);
+  return LLM_TRANSPORT_TIMEOUT_DEFAULT_MS;
+}
+
 export class LLMService {
   private baseURL: string;
   private apiKey: string;
@@ -1206,9 +1228,9 @@ export class LLMService {
       this.client = new LLMClient({
          baseURL: this.baseURL,
          apiKey: this.apiKey,
-         timeout: 900000,
+         timeout: llmTransportTimeoutMs(),
        });
-      console.log('[LLMService] LLMClient initialized successfully');
+      console.log(`[LLMService] LLMClient initialized successfully, timeout ${llmTransportTimeoutMs()}ms`);
     } catch (error) {
       console.warn('llm-client not installed. Using fallback implementation.');
       console.warn('[LLMService] Error:', error);
@@ -1686,7 +1708,10 @@ export class LLMService {
     // ============================================================================
     console.log(`[LLMService.generateStream] ENTERED: userId=${userId}, chatId=${chatId}, userMessageLen=${userMessage.length}`);
     
-    const timeoutMs = 900000; // 15 минут таймаут
+    // Классификация ошибки: «таймаут» или нет. Поронок обязан совпадать с
+    // реальным потолком транспорта (llm-client), иначе длинный, но живой ответ
+    // на медленной модели получал ярлык Request timeout на 15-й минуте.
+    const timeoutMs = llmTransportTimeoutMs();
     const startTime = Date.now();
     let contentTokenCount = 0;
     let reasoningTokenCount = 0;

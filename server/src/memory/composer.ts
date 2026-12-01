@@ -22,6 +22,7 @@ import { getMemorySettings, MemorySettings } from './settings';
 import { AGENT_SYSTEM } from './prompts';
 import { AppendOnlyTranscript, TranscriptSnapshot } from './transcript';
 import { stemCompatible } from './resolver';
+import { withDeadline, ANSWER_MARGIN_TOKENS } from './deadline';
 
 export interface FactRef {
   id: number;
@@ -319,20 +320,28 @@ export async function composeMemory(
 
   const call: AuxCall =
     options.call ??
-    ((messages) =>
-      llmService.generateFromPrompt('', {
-        messages: messages as any,
-        temperature: 0,
-        maxTokens: settings.composer_max_tokens + 1200,
-        reasoningBudgetTokens: settings.reasoning_budget_composer,
-        signal: options.signal,
-        onToken: options.onToken,
-        onUsage: (raw: any) => {
-          meta.usageTotals.promptTokens += raw?.prompt_tokens ?? 0;
-          meta.usageTotals.completionTokens += raw?.completion_tokens ?? 0;
-          meta.usageTotals.reasoningTokens += raw?.completion_tokens_details?.reasoning_tokens ?? 0;
-        },
-      }));
+    ((messages) => {
+      // Дедлайн одного хода агента раньше не применялся вовсе: настройка
+      // `composer_timeout_ms` существовала в UI, но в код не приходила, и
+      // застрявший ход держал весь цикл (и слот очереди) до транспортного
+      // потолка. Теперь у каждой итерации свой потолок с внятной причиной.
+      const deadline = withDeadline(settings.composer_timeout_ms, `ход агента (итерация ${meta.iterations + 1})`, options.signal);
+      return llmService
+        .generateFromPrompt('', {
+          messages: messages as any,
+          temperature: 0,
+          maxTokens: settings.composer_max_tokens + ANSWER_MARGIN_TOKENS,
+          reasoningBudgetTokens: settings.reasoning_budget_composer,
+          signal: deadline.signal,
+          onToken: options.onToken,
+          onUsage: (raw: any) => {
+            meta.usageTotals.promptTokens += raw?.prompt_tokens ?? 0;
+            meta.usageTotals.completionTokens += raw?.completion_tokens ?? 0;
+            meta.usageTotals.reasoningTokens += raw?.completion_tokens_details?.reasoning_tokens ?? 0;
+          },
+        })
+        .finally(deadline.done);
+    });
 
   let retries = 0;
 
@@ -358,7 +367,12 @@ export async function composeMemory(
         meta.fallbackReason = 'parse';
         break;
       }
-      transcript.append('user', `Ответ не распарсен (${parsed.error}). Ответь одним JSON-объектом или {"enough": true}.`);
+      transcript.append(
+        'user',
+        `Ответ не распарсен (${parsed.error}). Ответь ОДНИМ JSON-объектом, без текста до и после него. ` +
+          'Форма запроса: {"entities":["Имя"],"read_messages":[123],"want":{"timeline":[],"links":false,"scene_state":false},"notes":"зачем"}. ' +
+          'Форма готовности: {"enough":true,"brief":"одним предложением"}. Других полей не добавляй.'
+      );
       continue;
     }
 

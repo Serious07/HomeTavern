@@ -21,6 +21,10 @@ export interface MemorySettings {
   turn_excerpts_max_tokens: number;
   composer_max_tokens: number;
   composer_timeout_ms: number;
+  /** Потолок одного фонового вызова модели (посев, экстрактор, бэкфилл), мс. */
+  aux_timeout_ms: number;
+  /** Потолок одной задачи догонки ленты, мс. */
+  backfill_budget_ms: number;
   read_messages_max: number;
   extract_min_chars: number;
   extract_batch_pairs: number;
@@ -32,6 +36,14 @@ export interface MemorySettings {
   seed_auto_lock: boolean;
 }
 
+/**
+ * Таймауты. Дефолты подняты, потому что вспомогательные проходы на reasoning
+ * 8192 считаются минутами, а не секундами: прежние 15 минут транспорта и 15
+ * секунд «таймаута композера» (который к тому же нигде не применялся) резали
+ * формирование первых воспоминаний на середине. Правило: транспортный потолок
+ * (`LLM_REQUEST_TIMEOUT_MS`, см. llm.service) больше любого дедлайна режима, а
+ * дедлайн режима больше ожидаемого времени прохода. Значение <= 0 = без дедлайна.
+ */
 export const MEMORY_SETTINGS_DEFAULTS: MemorySettings = {
   default_mode: 'full',
   window_pairs: 5,
@@ -39,13 +51,15 @@ export const MEMORY_SETTINGS_DEFAULTS: MemorySettings = {
   window_max_tokens: 8000,
   memory_budget_ratio: 0.35,
   index_active_limit: 60,
-  loop_budget_ms: 300_000,
+  loop_budget_ms: 900_000,
   loop_max_iterations: 10,
   loop_max_tokens_read: 30_000,
   turn_brief_max_tokens: 900,
   turn_excerpts_max_tokens: 600,
   composer_max_tokens: 300,
-  composer_timeout_ms: 15_000,
+  composer_timeout_ms: 600_000,
+  aux_timeout_ms: 1_800_000,
+  backfill_budget_ms: 3_600_000,
   read_messages_max: 30,
   extract_min_chars: 80,
   extract_batch_pairs: 1,

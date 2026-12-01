@@ -64,6 +64,20 @@ test('сущность заводится один раз, повторный up
   assert.equal(second.entity.first_seen_message_id, 100, 'первое появление не сдвигается');
 });
 
+test('правка сущности из раздела ОБНОВЛЕНИЯ: непустой дескриптор заменяет, пустой не затирает', () => {
+  const chatId = newChat();
+
+  const seeded = memoryEntities.upsert({ chatId, kind: 'npc', name: 'незнакомка', brief: 'женщина в плаще у кузницы' });
+  assert.equal(seeded.created, true);
+
+  const edited = memoryEntities.upsert({ chatId, kind: 'npc', name: 'незнакомка', brief: 'Марта, дочь Громиллы' });
+  assert.equal(edited.created, false);
+  assert.equal(edited.entity.brief, 'Марта, дочь Громиллы', 'суть записи обновляется, а не накапливается');
+
+  const aliasesOnly = memoryEntities.upsert({ chatId, kind: 'npc', name: 'незнакомка', aliases: ['Марта'] });
+  assert.equal(aliasesOnly.entity.brief, 'Марта, дочь Громиллы', 'правка без дескриптора не имеет права стирать прежний');
+});
+
 test('разрешение имён: точное, по алиасу, по единственному первому слову', () => {
   const chatId = newChat();
   memoryEntities.upsert({ chatId, kind: 'npc', name: 'Марта Ветров', aliases: ['ведьма'] });

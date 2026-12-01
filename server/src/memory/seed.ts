@@ -23,7 +23,8 @@ import { llmService } from '../services/llm.service';
 import { parseSeedOutput, ParsedEntity } from './contracts';
 import { memoryEntities, memorySeeds, MemorySeedRecord } from './repository';
 import { getMemorySettings } from './settings';
-import { SEED_INSTRUCTION } from './prompts';
+import { SEED_SYSTEM } from './prompts';
+import { withDeadline, ANSWER_MARGIN_TOKENS } from './deadline';
 
 export interface SeedSources {
   chatId: number;
@@ -169,26 +170,36 @@ export async function buildSeed(
 
   if (options.callLlm ?? true) {
     llmCalled = true;
-    const answer = await llmService.generateFromPrompt(
-      [
-        SEED_INSTRUCTION,
-        '',
-        'КАРТА ПЕРСОНАЖА:',
-        `имя: ${sources.character.name}`,
-        `описание: ${sources.character.description}`,
-        `характер: ${sources.character.personality}`,
-        `системный промпт: ${sources.character.system_prompt}`,
-        `первое приветствие: ${sources.character.greeting?.slice(0, 2000)}`,
-        '',
-        'ГЛАВНЫЙ ГЕРОЙ:',
-        `имя: ${sources.hero.name}`,
-        sources.hero.profile,
-      ].join('\n'),
-      {
+    const materials = [
+      'КАРТА ПЕРСОНАЖА:',
+      `имя: ${sources.character.name}`,
+      `описание: ${sources.character.description}`,
+      `характер: ${sources.character.personality}`,
+      `системный промпт: ${sources.character.system_prompt}`,
+      `первое приветствие: ${sources.character.greeting?.slice(0, 2000)}`,
+      '',
+      'ГЛАВНЫЙ ГЕРОЙ:',
+      `имя: ${sources.hero.name}`,
+      sources.hero.profile,
+    ].join('\n');
+
+    // Посев - самый долгий вспомогательный проход: на reasoning 8192 он идёт
+    // минутами. Без дедлайна задача в очереди могла висеть до транспортного
+    // потолка, с ним - падает с текстом, который пользователь видит в ленте.
+    const deadline = withDeadline(settings.aux_timeout_ms, 'посев мира', options.signal);
+    let answer: string;
+    try {
+      answer = await llmService.generateFromPrompt('', {
+        messages: [
+          { role: 'system', content: SEED_SYSTEM },
+          { role: 'user', content: materials },
+        ],
         temperature: 0,
-        maxTokens: 1200,
+        // Потолок вывода обязан превышать бюджет размышления: иначе модель
+        // упирается в max_tokens в середине thinking и отдаёт пустой content.
+        maxTokens: settings.reasoning_budget_merge + ANSWER_MARGIN_TOKENS,
         reasoningBudgetTokens: settings.reasoning_budget_merge,
-        signal: options.signal,
+        signal: deadline.signal,
         onToken: options.onToken,
         onReasoning: options.onReasoning,
         onUsage: (raw: any) => {
@@ -196,8 +207,10 @@ export async function buildSeed(
           usage.completionTokens = raw?.completion_tokens ?? null;
           usage.reasoningTokens = raw?.completion_tokens_details?.reasoning_tokens ?? null;
         },
-      }
-    );
+      });
+    } finally {
+      deadline.done();
+    }
     parsed = parseSeedOutput(answer);
   }
 

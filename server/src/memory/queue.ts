@@ -16,7 +16,7 @@ import { memoryEventsHub } from './events';
 import { backfillChat, extractNextBatch } from './extract';
 import { MemoryJob, memoryJobs, memorySeeds } from './repository';
 import { refreshProjection } from './resolver';
-import { memoryEnabled, maxConcurrentJobs } from './settings';
+import { memoryEnabled, maxConcurrentJobs, getMemorySettings } from './settings';
 
 /**
  * Пакетный стрим токенов фоновой задачи в SSE (§14). Отдавать модель токен за
@@ -173,6 +173,7 @@ class MemoryQueue {
         return {
           facts: outcome.factsAppended,
           entities: outcome.entitiesCreated,
+          updated: outcome.entitiesUpdated,
           ambiguous: outcome.ambiguous.length,
           parseOk: outcome.parseOk,
         };
@@ -184,7 +185,9 @@ class MemoryQueue {
           const progress = await backfillChat(job.chat_id, job.user_id, {
             recentFirst: payload.recentFirst ?? 50,
             maxBatches: payload.maxBatches ?? 500,
-            budgetMs: payload.budgetMs ?? 30 * 60_000,
+            // Потолок догонки - настройка режима, а не константа: на батче в
+            // 5+ минут часовая догонка длинного чата - норма, а не зависание.
+            budgetMs: payload.budgetMs ?? getMemorySettings(job.user_id).backfill_budget_ms,
             shouldStop: () => llmService.isGenerating(job.chat_id) || !memoryJobs.isRunning(job.id),
             onToken: pump.onToken,
             onReasoning: pump.onReasoning,

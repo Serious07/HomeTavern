@@ -133,6 +133,49 @@ test('пустой и мусорный вывод не бросают исклю
   }
 });
 
+test('ОБНОВЛЕНИЯ: правка уже заведенной сущности читается отдельным разделом', () => {
+  const text = `СУЩНОСТИ:
+ОБНОВЛЕНИЯ:
+- незнакомка | дескриптор: Марта, дочь Громиллы, боится гнева отца | сообщения: 119
+- Кузница | алиасы: кузня, мастерская | сообщения: 120
+ИДЕНТИЧНОСТЬ:
+- незнакомка => Марта | сообщения: 119
+ФАКТЫ:
+- npc=Марта | state | боится, что отец выгонит её | сообщения: 121
+СВЯЗИ:
+СОБЫТИЯ:
+СОСТОЯНИЕ ГГ:`;
+
+  const parsed = parseExtractionOutput(text);
+
+  assert.equal(parsed.updates.length, 2, `правок: ${parsed.updates.length}`);
+  assert.deepEqual(parsed.updates[0], {
+    name: 'незнакомка',
+    descriptor: 'Марта, дочь Громиллы, боится гнева отца',
+    aliases: [],
+    messageIds: [119],
+  });
+  assert.deepEqual(parsed.updates[1].aliases, ['кузня', 'мастерская']);
+  assert.equal(parsed.updates[1].descriptor, '', 'пустой дескриптор не должен выдумываться из пустоты');
+  assert.equal(parsed.rejectedLines.length, 0);
+  assert.ok(parsed.ok);
+
+  // ОБНОВЛЕНИЯ опциональны: в отрезке могла не измениться суть ни одной записи.
+  assert.ok(!REQUIRED_SECTION_KEYS.includes(SECTION_KEYS.updates));
+});
+
+test('заголовки разделов: единственное число и варианты написания приводятся к канону', () => {
+  for (const eventKey of ['СОБЫТИЯ', 'СОБЫТИЕ']) {
+    const parsed = parseExtractionOutput(
+      `СУЩНОСТИ:\nФАКТЫ:\nСВЯЗИ:\n${eventKey}:\n= Ночной пожар | ночь 4 | предшествовало: искра | итог: потушили | участники: Марта | 126\nСОСТОЯНИЕ ГГ:`
+    );
+    assert.deepEqual(parsed.missingSections, [], `ключ ${eventKey}`);
+    assert.equal(parsed.events.length, 1, `ключ ${eventKey}`);
+    assert.equal(parsed.events[0].title, 'Ночной пожар');
+    assert.equal(parsed.events[0].whenLabel, 'ночь 4');
+  }
+});
+
 test('план композера: чистый JSON, JSON в обёртке и обрезанный хвост', () => {
   const clean = parseAgentPlanOutput('{"entities":["Марта Ветров"],"read_messages":[40122,40126],"want":{"timeline":["Марта Ветров"],"links":true,"scene_state":false},"notes":"проверить, жив ли Кром"}');
   assert.equal(clean.error, null);

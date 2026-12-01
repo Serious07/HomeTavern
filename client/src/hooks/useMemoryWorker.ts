@@ -49,6 +49,12 @@ export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMem
   const [tail, setTail] = useState('');
   const [liveBusy, setLiveBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * Текст упавшей фоновой задачи. Отдельно от `error`: опрос состояния чистит
+   * `error` при каждом успешном `/state`, а задача могла упасть минуту назад -
+   * на одном общем поле сообщение о падении исчезало бы через секунду.
+   */
+  const [jobError, setJobError] = useState<string | null>(null);
   const tailRef = useRef('');
 
   const refresh = useCallback(async () => {
@@ -84,6 +90,11 @@ export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMem
     setTail('');
     setPhase(null);
     setLiveBusy(false);
+    setJobError(null);
+
+    // Последняя запущенная задача: по неё подписываем подпись прогресса (у
+    // job.progress нет своего kind) и по ней же снимаем ошибку при успехе.
+    let kind: string | null = null;
 
     const source = new EventSource(memoryApi.streamUrl(chatId));
 
@@ -103,11 +114,28 @@ export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMem
       } else if (type === 'job.started') {
         tailRef.current = '';
         setTail('');
-        setPhase(KIND_LABEL[payload?.kind] ?? payload?.kind ?? 'работает');
+        kind = payload?.kind ?? null;
+        setPhase(KIND_LABEL[kind ?? ''] ?? kind ?? 'работает');
         setLiveBusy(true);
+        setJobError(null);
       } else if (type === 'phase') {
         setPhase(payload?.detail ?? payload?.phase ?? 'работает');
-      } else if (type === 'job.done' || type === 'job.failed' || type === 'job.paused') {
+      } else if (type === 'job.progress') {
+        // Догонка истории идёт минутами: счётчик в подписи отличает «работает»
+        // от «зависло» лучше, чем неподвижная бегущая строка.
+        const label = (kind && KIND_LABEL[kind]) || 'читаю историю в память';
+        setPhase(`${label} · батчей ${payload?.batches ?? 0}, сообщений ${payload?.messages ?? 0}`);
+      } else if (type === 'job.failed') {
+        // Текст падения обязан дойти до пользователя: без него длинная задача
+        // «молча» возвращается в очередь, и выглядит это как зависание памяти.
+        setLiveBusy(false);
+        setJobError(payload?.error ? `память: ${payload.error}` : 'память: задача упала');
+        void refresh();
+      } else if (type === 'job.done') {
+        setLiveBusy(false);
+        setJobError(null);
+        void refresh();
+      } else if (type === 'job.paused') {
         setLiveBusy(false);
         void refresh();
       } else if (type === 'seed.updated' || type === 'seed.locked' || type === 'memory.updated') {
@@ -148,5 +176,5 @@ export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMem
     }
   }, [busy]);
 
-  return { enabled, state, loaded, busy, ready, phase, tail, blockSend, error, refresh };
+  return { enabled, state, loaded, busy, ready, phase, tail, blockSend, error: jobError ?? error, refresh };
 }

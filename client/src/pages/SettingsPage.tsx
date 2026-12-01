@@ -21,7 +21,9 @@ const MEMORY_ROWS: Array<{ key: string; label: string; hint?: string; step?: num
   { key: 'memory_reasoning_budget_extractor', label: 'Мышление экстрактора, токенов', hint: 'Размышление при извлечении фактов из переписки.' },
   { key: 'memory_reasoning_budget_merge', label: 'Мышление сида/слияния, токенов', hint: 'Размышление при посеве мира и слиянии сущностей.' },
   { key: 'memory_composer_max_tokens', label: 'Ответ композера, макс. токенов', hint: 'Должен быть больше бюджета мышления композера.' },
-  { key: 'memory_composer_timeout_ms', label: 'Таймаут композера, мс' },
+  { key: 'memory_composer_timeout_ms', label: 'Ход агента подбора, мс', hint: 'Потолок одного обращения агента к модели за ответ. 0 - без потолка.' },
+  { key: 'memory_aux_timeout_ms', label: 'Фоновый проход (посев, извлечение), мс', hint: 'Потолок одного долгого вызова модели в фоне. Посев мира и батч экстрактора на большом reasoning считаются минутами.' },
+  { key: 'memory_backfill_budget_ms', label: 'Догонка истории, бюджет, мс', hint: 'Сколько может длиться одна задача чтения истории в память.' },
   { key: 'memory_window_pairs', label: 'Пар переписки в окне', min: 1 },
   { key: 'memory_window_min_tokens', label: 'Окно, мин. токенов' },
   { key: 'memory_window_max_tokens', label: 'Окно, макс. токенов' },
@@ -31,6 +33,7 @@ const MEMORY_ROWS: Array<{ key: string; label: string; hint?: string; step?: num
   { key: 'memory_extract_min_chars', label: 'Мин. символов для извлечения' },
   { key: 'memory_read_messages_max', label: 'Сообщений на чтение за ход', min: 1 },
   { key: 'memory_loop_max_iterations', label: 'Макс. итераций агента', min: 1 },
+  { key: 'memory_loop_budget_ms', label: 'Цикл подбора на ответ, бюджет, мс', hint: 'Потолок всего цикла подбора памяти (все итерации вместе).' },
   { key: 'memory_loop_max_tokens_read', label: 'Прочитано токенов за ход, лимит' },
 ];
 

@@ -15,8 +15,9 @@ import { llmService } from '../services/llm.service';
 import { parseExtractionOutput, ParsedExtraction } from './contracts';
 import { memoryChat, memoryEntities, memoryEvents, memoryFacts, memoryLinks, memorySuggestions, MemoryEntity } from './repository';
 import { getMemorySettings } from './settings';
-import { extractionInstruction } from './prompts';
+import { EXTRACTION_SYSTEM, extractionUserBlock } from './prompts';
 import { buildNameDictionary, refreshProjection, resolveEntityName } from './resolver';
+import { withDeadline, ANSWER_MARGIN_TOKENS } from './deadline';
 
 export interface ExtractionOutcome {
   chatId: number;
@@ -24,6 +25,8 @@ export interface ExtractionOutcome {
   processedToId: number | null;
   processedMessages: number;
   entitiesCreated: number;
+  /** Правки уже заведенных сущностей (раздел ОБНОВЛЕНИЯ). */
+  entitiesUpdated: number;
   factsAppended: number;
   linksAdded: number;
   eventsAdded: number;
@@ -111,6 +114,7 @@ export async function extractNextBatch(
     processedToId: null,
     processedMessages: 0,
     entitiesCreated: 0,
+    entitiesUpdated: 0,
     factsAppended: 0,
     linksAdded: 0,
     eventsAdded: 0,
@@ -157,31 +161,39 @@ export async function extractNextBatch(
   const context = readWindowBefore(chatId, region[0].id, 10);
   const whitelist = new Set<number>([...context, ...region].map((row) => row.id));
 
-  const prompt = `${extractionInstruction(buildNameDictionary(chatId))}
-
-КОНТЕКСТ (уже извлечено, не повторяй эти факты):
-${context.length ? renderMessages(context, 300) : '(нет)'}
-
-ОТРЕЗОК (извлеки только отсюда):
-${renderMessages(region, options.maxCharsPerMessage ?? 700)}
-
-После каждого факта, связи и события - номера сообщений в квадратных скобках из текста выше.`;
+  const userBlock = extractionUserBlock({
+    dictionary: buildNameDictionary(chatId),
+    context: context.length ? renderMessages(context, 300) : '(нет)',
+    region: renderMessages(region, options.maxCharsPerMessage ?? 700),
+  });
 
   const usage = { promptTokens: null as number | null, completionTokens: null as number | null, reasoningTokens: null as number | null };
 
-  const answer = await llmService.generateFromPrompt(prompt, {
-    temperature: 0.2,
-    maxTokens: 2000,
-    reasoningBudgetTokens: settings.reasoning_budget_extractor,
-    signal: options.signal,
-    onToken: options.onToken,
-    onReasoning: options.onReasoning,
-    onUsage: (raw: any) => {
-      usage.promptTokens = raw?.prompt_tokens ?? null;
-      usage.completionTokens = raw?.completion_tokens ?? null;
-      usage.reasoningTokens = raw?.completion_tokens_details?.reasoning_tokens ?? null;
-    },
-  });
+  // Батч экстрактора на reasoning 8192 считается минутами; дедлайн снимает
+  // задачу с выполнения внятной причиной, а не вечным висением очереди.
+  const deadline = withDeadline(settings.aux_timeout_ms, 'батч извлечения', options.signal);
+  let answer: string;
+  try {
+    answer = await llmService.generateFromPrompt('', {
+      messages: [
+        { role: 'system', content: EXTRACTION_SYSTEM },
+        { role: 'user', content: userBlock },
+      ],
+      temperature: 0.2,
+      maxTokens: settings.reasoning_budget_extractor + ANSWER_MARGIN_TOKENS,
+      reasoningBudgetTokens: settings.reasoning_budget_extractor,
+      signal: deadline.signal,
+      onToken: options.onToken,
+      onReasoning: options.onReasoning,
+      onUsage: (raw: any) => {
+        usage.promptTokens = raw?.prompt_tokens ?? null;
+        usage.completionTokens = raw?.completion_tokens ?? null;
+        usage.reasoningTokens = raw?.completion_tokens_details?.reasoning_tokens ?? null;
+      },
+    });
+  } finally {
+    deadline.done();
+  }
 
   const parsed: ParsedExtraction = parseExtractionOutput(answer);
   const outcome: ExtractionOutcome = {
@@ -209,6 +221,56 @@ ${renderMessages(region, options.maxCharsPerMessage ?? 700)}
       lastSeenMessageId: outcome.processedToId,
     });
     if (result.created) outcome.entitiesCreated += 1;
+    touched.add(result.entity.id);
+  }
+
+  // Правка уже заведенной сущности (ОБНОВЛЕНИЯ). Имя обязательно должно резолвится:
+  // обновлять «похожее» имя молча нельзя, поэтому нерезолв уходит в ambiguous, а не
+  // в создание новой записи (иначе раздел стал бы вторым источником дублей).
+  for (const update of parsed.updates) {
+    const resolution = resolveEntityName(chatId, update.name);
+    if (resolution.status !== 'resolved') {
+      outcome.ambiguous.push({
+        name: update.name,
+        reason:
+          resolution.status === 'ambiguous'
+            ? `ОБНОВЛЕНИЯ: кандидатов - ${resolution.candidates.map((candidate) => candidate.name).join(', ')}`
+            : 'ОБНОВЛЕНИЯ: имени нет в словаре (правку нельзя применить к незаведённой сущности)',
+      });
+      continue;
+    }
+
+    const entity = resolution.entity;
+    const ids = keepWhitelisted(update.messageIds, whitelist, outcome);
+    const descriptor = update.descriptor;
+    if (!descriptor && !update.aliases.length) continue;
+
+    const result = memoryEntities.upsert({
+      chatId,
+      kind: entity.kind,
+      name: entity.name,
+      aliases: update.aliases,
+      brief: descriptor,
+      firstSeenMessageId: outcome.processedFromId ?? undefined,
+      lastSeenMessageId: outcome.processedToId ?? undefined,
+    });
+
+    if (result.created) outcome.entitiesCreated += 1;
+    else outcome.entitiesUpdated += 1;
+
+    if (descriptor) {
+      const anchorIds = ids.length ? ids : [outcome.processedToId!];
+      memoryFacts.append({
+        chatId,
+        entityId: result.entity.id,
+        kind: 'описание',
+        text: descriptor,
+        messageIds: anchorIds,
+        asOfMessageId: ids.length ? Math.max(...ids) : outcome.processedToId,
+      });
+      outcome.factsAppended += 1;
+    }
+
     touched.add(result.entity.id);
   }
 
