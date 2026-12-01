@@ -11,6 +11,8 @@ import {
   normalizeName,
   entityKey,
   parseMessageRefs,
+  SECTION_KEYS,
+  REQUIRED_SECTION_KEYS,
 } from '../src/memory/contracts';
 
 /**
@@ -91,6 +93,35 @@ test('битый вывод: markdown, нижний регистр ключей,
   assert.equal(parsed.ok, false, 'строка вне формата делает вывод неполным, но не фатальным');
   assert.equal(parsed.rejectedLines.length, 1);
   assert.match(parsed.rejectedLines[0], /не по формату/);
+});
+
+test('экстрактор читает ИДЕНТИЧНОСТЬ и участников события (§8.2.4, §8.3)', () => {
+  const text = `СУЩНОСТИ:
+- npc=Алиса
+ИДЕНТИЧНОСТЬ:
+- незнакомка => Алиса | сообщения: 62136
+- Тень → Страж | сообщения: 40120-40121
+ФАКТЫ:
+- Алиса | state | представилась у моста | сообщения: 62136
+СВЯЗИ:
+- Алиса -> Кром | союз | сообщения: 62136
+СОБЫТИЕ:
+- Встреча у моста | участники: Алиса, Кром | сообщения: 62137
+СОСТОЯНИЕ ГГ:
+цель: доверять незнакомке`;
+
+  const parsed = parseExtractionOutput(text);
+
+  assert.deepEqual(parsed.identities, [
+    { oldName: 'незнакомка', newName: 'Алиса', messageIds: [62136] },
+    { oldName: 'Тень', newName: 'Страж', messageIds: [40120, 40121] },
+  ]);
+  assert.deepEqual(parsed.events[0].participants, ['Алиса', 'Кром']);
+  assert.deepEqual(parsed.missingSections, []);
+  assert.ok(parsed.ok);
+
+  // ИДЕНТИЧНОСТЬ опциональна: в отрезке мог не представиться никто.
+  assert.ok(!REQUIRED_SECTION_KEYS.includes(SECTION_KEYS.identities));
 });
 
 test('пустой и мусорный вывод не бросают исключений', () => {

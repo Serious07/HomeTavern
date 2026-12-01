@@ -137,6 +137,42 @@ const TABLES: ReadonlyArray<readonly [string, string]> = [
     )`,
   ],
   [
+    // Участники события: обратимый индекс «событие -> сущность». Тот же массив
+    // лежит в memory_event_details.participants, но по нему нельзя выбрать
+    // «все события про сущность», а это нужно для хронологии сущности (§8.3).
+    'memory_event_participants',
+    `CREATE TABLE IF NOT EXISTS memory_event_participants (
+      event_entity_id INTEGER NOT NULL,
+      entity_id       INTEGER NOT NULL,
+      PRIMARY KEY (event_entity_id, entity_id),
+      FOREIGN KEY (event_entity_id) REFERENCES memory_entities(id) ON DELETE CASCADE,
+      FOREIGN KEY (entity_id)       REFERENCES memory_entities(id) ON DELETE CASCADE
+    ) WITHOUT ROWID`,
+  ],
+  [
+    // Подозрения на дубль, требующие подтверждения человека (§8.2.4). Гибрид:
+    // сервер сам переименовывает только при явном якоре; всё спорное оседает
+    // здесь. kind='merge' - два существующих объекта, 'rename' - переименовать
+    // без явного якоря. Обратимо: исходные сущности не трогаются до accept.
+    'memory_entity_suggestions',
+    `CREATE TABLE IF NOT EXISTS memory_entity_suggestions (
+      id               INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_id          INTEGER NOT NULL,
+      kind             TEXT NOT NULL,
+      entity_id        INTEGER NOT NULL,
+      target_entity_id INTEGER,
+      suggested_name   TEXT,
+      reason           TEXT,
+      message_ids      TEXT NOT NULL DEFAULT '[]',
+      status           TEXT NOT NULL DEFAULT 'pending',
+      created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (chat_id)          REFERENCES chats(id) ON DELETE CASCADE,
+      FOREIGN KEY (entity_id)        REFERENCES memory_entities(id) ON DELETE CASCADE,
+      FOREIGN KEY (target_entity_id) REFERENCES memory_entities(id) ON DELETE CASCADE
+    )`,
+  ],
+  [
     'memory_jobs',
     `CREATE TABLE IF NOT EXISTS memory_jobs (
       id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -195,6 +231,14 @@ const INDEXES: ReadonlyArray<readonly [string, string]> = [
   ['idx_memory_jobs_pick', 'CREATE INDEX IF NOT EXISTS idx_memory_jobs_pick ON memory_jobs(status, run_after)'],
   ['idx_memory_jobs_chat', 'CREATE INDEX IF NOT EXISTS idx_memory_jobs_chat ON memory_jobs(chat_id, status)'],
   ['idx_memory_plans_chat', 'CREATE INDEX IF NOT EXISTS idx_memory_plans_chat ON memory_plans(chat_id, created_at)'],
+  [
+    'idx_memory_event_participants_entity',
+    'CREATE INDEX IF NOT EXISTS idx_memory_event_participants_entity ON memory_event_participants(entity_id)',
+  ],
+  [
+    'idx_memory_suggestions_chat',
+    'CREATE INDEX IF NOT EXISTS idx_memory_suggestions_chat ON memory_entity_suggestions(chat_id, status)',
+  ],
 ];
 
 function existingNames(db: any, type: 'table' | 'index'): Set<string> {

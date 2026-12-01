@@ -140,7 +140,10 @@ export function buildNameDictionary(chatId: number, limit = 200): string {
 
   const lines = entities.map((entity) => {
     const aliases = entity.aliases.length ? ` | алиасы: ${entity.aliases.join(', ')}` : '';
-    return `${entity.kind}: ${entity.name}${aliases}`;
+    // Дескриптор помогает модели узнать описательную запись («незнакомка») и
+    // связать её с именем через ИДЕНТИЧНОСТЬ, а не заводить дубль.
+    const brief = entity.brief ? ` — ${entity.brief}` : '';
+    return `${entity.kind}: ${entity.name}${brief}${aliases}`;
   });
 
   const counts = new Map<string, number>();

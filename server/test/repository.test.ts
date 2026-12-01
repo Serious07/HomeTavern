@@ -10,6 +10,7 @@ import {
   memoryLinks,
   memoryPlans,
   memorySeeds,
+  memorySuggestions,
 } from '../src/memory/repository';
 import { buildNameDictionary, projectEntity, refreshProjection, resolveEntityName } from '../src/memory/resolver';
 
@@ -407,4 +408,55 @@ test('сид: версия растёт, лок фиксирует выбор и
 
   memorySeeds.updatePrompt(draft.id, 'правь руками', 'hash-3');
   assert.equal(memorySeeds.byId(draft.id)!.status, 'draft', 'ручная правка снимает лок (§5.3)');
+});
+
+test('переименование сохраняет прежнее имя алиасом и отказывает на занятое (§8.2.4)', () => {
+  const chatId = newChat();
+  const anon = memoryEntities.upsert({ chatId, kind: 'npc', name: 'незнакомка', aliases: ['девушка у костра'] }).entity;
+
+  const renamed = memoryEntities.rename(anon.id, 'Алиса', ['незнакомка']);
+  assert.equal(renamed.ok, true);
+  assert.equal(renamed.entity!.name, 'Алиса');
+  assert.ok(renamed.entity!.aliases.includes('незнакомка'), 'прежнее имя остаётся алиасом');
+  assert.ok(renamed.entity!.aliases.includes('девушка у костра'));
+
+  const byAlias = resolveEntityName(chatId, 'незнакомка', 'npc');
+  assert.equal(byAlias.status === 'resolved' ? byAlias.entity.id : null, anon.id, 'старое имя ведёт к той же записи');
+
+  memoryEntities.upsert({ chatId, kind: 'npc', name: 'Виктор' });
+  const clash = memoryEntities.rename(anon.id, 'Виктор');
+  assert.equal(clash.ok, false, 'занятое имя - это слияние, а не переименование');
+  assert.match(clash.error!, /занято/);
+});
+
+test('хронология сущности: события по обратному индексу участников, свежие сверху (§8.3)', () => {
+  const chatId = newChat();
+  const hero = memoryEntities.upsert({ chatId, kind: 'hero', name: 'ГГ' }).entity;
+  const npc = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Алиса' }).entity;
+
+  memoryEvents.add({ chatId, title: 'Знакомство у моста', participantIds: [hero.id, npc.id], asOfMessageId: 100, messageIds: [100] });
+  memoryEvents.add({ chatId, title: 'Ссора', participantIds: [npc.id], asOfMessageId: 200, messageIds: [200] });
+
+  assert.deepEqual(memoryEvents.forEntity(hero.id).map((e) => e.name), ['Знакомство у моста'], 'ГГ был только на знакомстве');
+  assert.deepEqual(memoryEvents.forEntity(npc.id).map((e) => e.name), ['Ссора', 'Знакомство у моста']);
+});
+
+test('предложения: дедуп незакрытого подозрения, список pending и статус', () => {
+  const chatId = newChat();
+  const a = memoryEntities.upsert({ chatId, kind: 'npc', name: 'незнакомка' }).entity;
+  const b = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Алиса' }).entity;
+
+  const first = memorySuggestions.add({ chatId, kind: 'merge', entityId: a.id, targetEntityId: b.id, reason: 'возможно, одно лицо', messageIds: [10, 11] });
+  assert.ok(first);
+  const again = memorySuggestions.add({ chatId, kind: 'merge', entityId: a.id, targetEntityId: b.id, messageIds: [12] });
+  assert.equal(again!.id, first!.id, 'то же незакрытое подозрение не плодится на каждый проход');
+  assert.deepEqual(again!.message_ids, [10, 11]);
+
+  assert.equal(memorySuggestions.list(chatId).length, 1);
+  memorySuggestions.setStatus(first!.id, 'dismissed');
+  assert.equal(memorySuggestions.byId(first!.id)!.status, 'dismissed');
+  assert.equal(memorySuggestions.list(chatId).length, 0, 'после закрытия в pending пусто');
+
+  const againAfter = memorySuggestions.add({ chatId, kind: 'merge', entityId: a.id, targetEntityId: b.id });
+  assert.notEqual(againAfter!.id, first!.id, 'после закрытия подозрение можно завести заново');
 });

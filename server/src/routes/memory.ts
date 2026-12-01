@@ -22,6 +22,7 @@ import {
   memoryLinks,
   memoryPlans,
   memorySeeds,
+  memorySuggestions,
 } from '../memory/repository';
 import { describeMemorySettings, getMemorySettings, memoryEnabled, setMemorySetting } from '../memory/settings';
 
@@ -214,10 +215,41 @@ router.get('/entity/:id', authenticate, (req: AuthenticatedRequest, res: Respons
   const chat = chatRepository.getChatById(entity.chat_id);
   if (!chat || chat.user_id !== req.user!.userId) return res.status(404).json({ error: 'Сущность не найдена' });
 
+  const facts = memoryFacts.forEntity(entity.id, { includeSuperseded: true, limit: 200 });
+  const events = memoryEvents.forEntity(entity.id, 100);
+
+  // Хронология сущности (§8.3): лента фактов и события с ней в одном порядке -
+  // по сообщению, к которому привязаны. Вытесненные факты помечены, чтобы UI
+  // мог показать «было → стало», а не молча потерять старое значение.
+  const chronology = [
+    ...facts.map((f) => ({
+      type: 'fact' as const,
+      id: f.id,
+      kind: f.kind,
+      text: f.text,
+      asOfMessageId: f.as_of_message_id,
+      refs: f.source_message_ids,
+      superseded: f.status !== 'active',
+      createdAt: f.created_at,
+    })),
+    ...events.map((e) => ({
+      type: 'event' as const,
+      id: e.id,
+      kind: 'event',
+      text: e.name,
+      detail: [e.when_label, e.lead_up, e.outcome].filter(Boolean).join(' · ') || null,
+      asOfMessageId: e.as_of_message_id,
+      refs: [] as number[],
+      superseded: false,
+      createdAt: null as string | null,
+    })),
+  ].sort((a, b) => (b.asOfMessageId ?? 0) - (a.asOfMessageId ?? 0));
+
   res.json({
     entity,
-    facts: memoryFacts.forEntity(entity.id, { includeSuperseded: true, limit: 200 }),
+    facts,
     links: memoryLinks.forEntity(entity.id, 100),
+    chronology,
   });
 });
 
@@ -243,6 +275,61 @@ router.post('/entity/:id/unmerge', authenticate, (req: AuthenticatedRequest, res
   const result = memoryEntities.unmerge(entity.id);
   if (!result.ok) return res.status(400).json({ error: result.error });
 
+  res.json({ ok: true });
+});
+
+// === Подозрения на дубль (§8.2.4): подтверждает человек ===
+
+function ownedSuggestion(req: AuthenticatedRequest, res: Response) {
+  const suggestion = memorySuggestions.byId(Number(req.params.id));
+  if (!suggestion) {
+    res.status(404).json({ error: 'Предложение не найдено' });
+    return null;
+  }
+  const chat = chatRepository.getChatById(suggestion.chat_id);
+  if (!chat || chat.user_id !== req.user!.userId) {
+    res.status(404).json({ error: 'Предложение не найдено' });
+    return null;
+  }
+  return suggestion;
+}
+
+router.get('/suggestions/:chatId', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  const access = ownChat(req, res, req.params.chatId);
+  if (!access) return;
+
+  const rows = memorySuggestions.list(access.chatId, 'pending').map((s) => ({
+    ...s,
+    entityName: memoryEntities.byId(s.entity_id)?.name ?? `#${s.entity_id}`,
+    targetEntityName: s.target_entity_id ? memoryEntities.byId(s.target_entity_id)?.name ?? `#${s.target_entity_id}` : null,
+  }));
+  res.json({ suggestions: rows });
+});
+
+router.post('/suggestions/:id/accept', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  const suggestion = ownedSuggestion(req, res);
+  if (!suggestion) return;
+  if (suggestion.status !== 'pending') return res.status(400).json({ error: 'предложение уже обработано' });
+
+  if (suggestion.kind === 'merge') {
+    if (!suggestion.target_entity_id) return res.status(400).json({ error: 'нет цели слияния' });
+    const result = memoryEntities.merge(suggestion.entity_id, suggestion.target_entity_id);
+    if (!result.ok) return res.status(400).json({ error: result.error });
+  } else {
+    if (!suggestion.suggested_name) return res.status(400).json({ error: 'нет нового имени' });
+    const result = memoryEntities.rename(suggestion.entity_id, suggestion.suggested_name);
+    if (!result.ok) return res.status(400).json({ error: result.error });
+  }
+
+  memorySuggestions.setStatus(suggestion.id, 'accepted');
+  memoryEventsHub.emit(suggestion.chat_id, 'memory.updated', { suggestion: 'accepted' });
+  res.json({ ok: true, kind: suggestion.kind });
+});
+
+router.post('/suggestions/:id/dismiss', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  const suggestion = ownedSuggestion(req, res);
+  if (!suggestion) return;
+  memorySuggestions.setStatus(suggestion.id, 'dismissed');
   res.json({ ok: true });
 });
 

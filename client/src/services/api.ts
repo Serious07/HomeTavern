@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { Character, CharacterGreeting, Chat, Message, Hero, SystemPrompt, LlmConnection, LlmConnectionCreate, LlmConnectionUpdate, LlmTestResult, MemoryState, MemoryEntity } from '../types';
+import { Character, CharacterGreeting, Chat, Message, Hero, SystemPrompt, LlmConnection, LlmConnectionCreate, LlmConnectionUpdate, LlmTestResult, MemoryState, MemoryEntity, MemorySuggestion, MemoryChronologyNode } from '../types';
 import { STORAGE_KEYS } from '../constants/storage';
 
 // Context API types
@@ -133,6 +133,12 @@ export const memoryApi = {
     api.get<{ entities: MemoryEntity[]; counts: Array<{ kind: string; status: string; count: number }> }>(
       `/memory/entities/${chatId}${kind ? `?kind=${kind}` : ''}`
     ),
+  entity: (id: number) =>
+    api.get<{ entity: MemoryEntity; facts: any[]; links: any[]; chronology: MemoryChronologyNode[] }>(`/memory/entity/${id}`),
+  suggestions: (chatId: number) =>
+    api.get<{ suggestions: MemorySuggestion[] }>(`/memory/suggestions/${chatId}`),
+  acceptSuggestion: (id: number) => api.post(`/memory/suggestions/${id}/accept`),
+  dismissSuggestion: (id: number) => api.post(`/memory/suggestions/${id}/dismiss`),
   timeline: (chatId: number, limit = 100) =>
     api.get<{ events: any[] }>(`/memory/timeline/${chatId}?limit=${limit}`),
   search: (chatId: number, query: string) =>

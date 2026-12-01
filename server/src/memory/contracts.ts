@@ -36,6 +36,7 @@ export interface ParsedEvent {
   whenLabel: string;
   leadUp: string;
   outcome: string;
+  participants: string[];
   messageIds: number[];
 }
 
@@ -44,8 +45,21 @@ export interface ParsedHeroState {
   text: string;
 }
 
+/**
+ * Заявление об идентичности (§8.2.4): «тот же, что раньше был безымянным».
+ * oldName - как записано в словаре (например, «незнакомка»), newName - как её
+ * назвали в отрезке. Разрешает авто-переименование только при якоре из
+ * сообщений; спорное уходит в предложение.
+ */
+export interface ParsedIdentity {
+  oldName: string;
+  newName: string;
+  messageIds: number[];
+}
+
 export interface ParsedExtraction {
   entities: ParsedEntity[];
+  identities: ParsedIdentity[];
   facts: ParsedFact[];
   links: ParsedLink[];
   events: ParsedEvent[];
@@ -80,11 +94,25 @@ export interface SanitizedPlan {
 
 export const SECTION_KEYS = {
   entities: 'СУЩНОСТИ',
+  identities: 'ИДЕНТИЧНОСТЬ',
   facts: 'ФАКТЫ',
   links: 'СВЯЗИ',
   event: 'СОБЫТИЕ',
   heroState: 'СОСТОЯНИЕ ГГ',
 } as const;
+
+/**
+ * Секции, отсутствие которых считается нарушением формата. ИДЕНТИЧНОСТЬ
+ * опциональна: в отрезке мог не представиться никто, и её отсутствие не повод
+    помечать вывод сломанным.
+ */
+export const REQUIRED_SECTION_KEYS: string[] = [
+  SECTION_KEYS.entities,
+  SECTION_KEYS.facts,
+  SECTION_KEYS.links,
+  SECTION_KEYS.event,
+  SECTION_KEYS.heroState,
+];
 
 /**
  * Нормализация имени для сопоставления (§8.2). Ё -> е, нижний регистр,
@@ -328,7 +356,31 @@ function parseEventLine(line: string): ParsedEvent | null {
     whenLabel: fields.get('когда') || fields.get('when') || whenBare,
     leadUp: fields.get('предшествовало') || fields.get('lead_up') || fields.get('leadup') || '',
     outcome: fields.get('итог') || fields.get('outcome') || '',
+    participants: parseAliases(fields.get('участники') || fields.get('участник') || fields.get('participants')),
     messageIds: parseMessageRefs(refsRaw),
+  };
+}
+
+/**
+ * Разбор строки идентичности (§8.2.4). Разделитель - `=>` или `→`, чтобы не
+ * путать с `kind=имя` в фактах: `- незнакомка => Алиса | сообщения: 62136`.
+ */
+function parseIdentityLine(line: string): ParsedIdentity | null {
+  const body = stripBullet(line);
+  if (!body) return null;
+  const { head, fields } = splitFields(body);
+
+  const pair = /(.+?)\s*(?:=>|→|->)\s*(.+)/.exec(head);
+  if (!pair) return null;
+
+  const oldName = pair[1].trim().replace(/^["«](.+?)["»]$/, '$1');
+  const newName = pair[2].trim().replace(/^["«](.+?)["»]$/, '$1');
+  if (!oldName || !newName) return null;
+
+  return {
+    oldName,
+    newName,
+    messageIds: parseMessageRefs(getRefValue(fields)),
   };
 }
 
@@ -350,6 +402,13 @@ export function parseExtractionOutput(text: string): ParsedExtraction {
     .filter((e): e is ParsedEntity => e !== null);
   (sections.get(SECTION_KEYS.entities) ?? []).forEach((l) => {
     if (stripBullet(l) && !parseEntityLine(l)) rejectedLines.push(l);
+  });
+
+  const identities = (sections.get(SECTION_KEYS.identities) ?? [])
+    .map((l) => parseIdentityLine(l))
+    .filter((i): i is ParsedIdentity => i !== null);
+  (sections.get(SECTION_KEYS.identities) ?? []).forEach((l) => {
+    if (stripBullet(l) && !parseIdentityLine(l)) rejectedLines.push(l);
   });
 
   const facts = (sections.get(SECTION_KEYS.facts) ?? [])
@@ -380,13 +439,13 @@ export function parseExtractionOutput(text: string): ParsedExtraction {
     if (stripBullet(l) && !parseHeroStateLine(l)) rejectedLines.push(l);
   });
 
-  const missingSections = (Object.values(SECTION_KEYS) as string[]).filter((k) => !sections.has(k));
+  const missingSections = REQUIRED_SECTION_KEYS.filter((k) => !sections.has(k));
 
   const gotAnything =
-    entities.length + facts.length + links.length + events.length + heroState.length > 0;
+    entities.length + identities.length + facts.length + links.length + events.length + heroState.length > 0;
   const ok = gotAnything && rejectedLines.length === 0;
 
-  return { entities, facts, links, events, heroState, rejectedLines, missingSections, ok };
+  return { entities, identities, facts, links, events, heroState, rejectedLines, missingSections, ok };
 }
 
 /** Разбор вывода засеивателя: только секция СУЩНОСТИ. */

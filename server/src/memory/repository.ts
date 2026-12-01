@@ -288,6 +288,39 @@ export class MemoryEntitiesRepository {
   deleteForChat(chatId: number): void {
     db.prepare('DELETE FROM memory_entities WHERE chat_id = ?').run(chatId);
   }
+
+  /**
+   * Переименование сущности (§8.2.4). Прежнее имя и алиасы остаются алиасами,
+   * чтобы старые ссылки и последующие упоминания продолжали попадать в запись.
+   * Отказывается, если новое имя уже занято другой активной сущностью того же
+   * чата и вида: это случай слияния, а не переименования, и он решается
+   * отдельно (через предложение), иначе столкнулись бы уникальные индексы.
+   */
+  rename(entityId: number, newName: string, addAliases: string[] = []): { ok: boolean; entity?: MemoryEntity; error?: string } {
+    const entity = this.byId(entityId);
+    if (!entity) return { ok: false, error: 'нет такой сущности' };
+    const nameNorm = normalizeName(newName);
+    if (!nameNorm) return { ok: false, error: 'пустое имя' };
+    if (nameNorm === entity.name_norm) {
+      // Имя то же, но могли добавиться алиасы.
+      if (addAliases.length) this.addAliases(entityId, addAliases);
+      return { ok: true, entity: this.byId(entityId)! };
+    }
+
+    const clash = db
+      .prepare('SELECT id FROM memory_entities WHERE chat_id = ? AND kind = ? AND name_norm = ? AND id <> ? AND status <> ?')
+      .get(entity.chat_id, entity.kind, nameNorm, entityId, 'merged') as { id: number } | undefined;
+    if (clash) return { ok: false, error: 'такое имя уже занято другой сущностью' };
+
+    const aliases = dedupeNames([entity.name, ...entity.aliases, ...addAliases].filter((a) => normalizeName(a) !== nameNorm));
+    db.prepare(
+      `UPDATE memory_entities
+       SET name = ?, name_norm = ?, aliases = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
+    ).run(newName.trim(), nameNorm, JSON.stringify(aliases), entityId);
+
+    return { ok: true, entity: this.byId(entityId)! };
+  }
 }
 
 export class MemoryFactsRepository {
@@ -512,6 +545,17 @@ export class MemoryEventsRepository {
       JSON.stringify(input.participantIds ?? [])
     );
 
+    // Обратимый индекс события: сначала чистим (событие могло прийти повторно с
+    // другим набором), затем пишем участников.
+    const participantIds = [...new Set((input.participantIds ?? []).map(Number).filter(Number.isFinite))].filter(
+      (id) => id !== entity.id
+    );
+    db.prepare('DELETE FROM memory_event_participants WHERE event_entity_id = ?').run(entity.id);
+    const insertParticipant = db.prepare(
+      'INSERT OR IGNORE INTO memory_event_participants (event_entity_id, entity_id) VALUES (?, ?)'
+    );
+    for (const participantId of participantIds) insertParticipant.run(entity.id, participantId);
+
     const facts = new MemoryFactsRepository();
     if (input.outcome || input.leadUp) {
       facts.append({
@@ -542,11 +586,102 @@ export class MemoryEventsRepository {
     return rows.map((row) => ({ ...row, participants: parseJsonArray(row.participants).map(Number) }));
   }
 
+  /** События, в которых сущность участвует (для хронологии сущности, §8.3). */
+  forEntity(entityId: number, limit = 60): Array<{ id: number; name: string; brief: string | null; as_of_message_id: number | null; when_label: string | null; lead_up: string | null; outcome: string | null; participants: number[] }> {
+    const rows = db
+      .prepare(
+        `SELECT e.id, e.name, e.brief, e.last_seen_message_id AS as_of_message_id,
+                d.when_label, d.lead_up, d.outcome, d.participants
+         FROM memory_event_participants p
+         JOIN memory_entities e ON e.id = p.event_entity_id AND e.status = 'active'
+         LEFT JOIN memory_event_details d ON d.entity_id = e.id
+         WHERE p.entity_id = ?
+         ORDER BY e.last_seen_message_id DESC
+         LIMIT ?`
+      )
+      .all(entityId, limit) as any[];
+    return rows.map((row) => ({ ...row, participants: parseJsonArray(row.participants).map(Number) }));
+  }
+
   counts(chatId: number): number {
     const row = db
       .prepare("SELECT COUNT(*) AS count FROM memory_entities WHERE chat_id = ? AND kind = 'event' AND status = 'active'")
       .get(chatId) as { count: number };
     return row.count;
+  }
+}
+
+export interface MemorySuggestion {
+  id: number;
+  chat_id: number;
+  kind: 'merge' | 'rename';
+  entity_id: number;
+  target_entity_id: number | null;
+  suggested_name: string | null;
+  reason: string | null;
+  message_ids: number[];
+  status: 'pending' | 'accepted' | 'dismissed';
+  created_at: string;
+}
+
+export class MemorySuggestionsRepository {
+  add(input: {
+    chatId: number;
+    kind: 'merge' | 'rename';
+    entityId: number;
+    targetEntityId?: number | null;
+    suggestedName?: string | null;
+    reason?: string;
+    messageIds?: number[];
+  }): MemorySuggestion | null {
+    // Дедуп: одинаковое незакрытое подозрение не плодим на каждый проход.
+    const existing = db
+      .prepare(
+        `SELECT * FROM memory_entity_suggestions
+         WHERE chat_id = ? AND kind = ? AND entity_id = ?
+           AND IFNULL(target_entity_id, -1) = IFNULL(?, -1)
+           AND IFNULL(suggested_name, '') = IFNULL(?, '')
+           AND status = 'pending'`
+      )
+      .get(input.chatId, input.kind, input.entityId, input.targetEntityId ?? null, input.suggestedName ?? null) as any;
+    if (existing) return this.map(existing);
+
+    const messageIds = [...new Set((input.messageIds ?? []).map(Number).filter(Number.isFinite))];
+    const info = db
+      .prepare(
+        `INSERT INTO memory_entity_suggestions (chat_id, kind, entity_id, target_entity_id, suggested_name, reason, message_ids)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.chatId,
+        input.kind,
+        input.entityId,
+        input.targetEntityId ?? null,
+        input.suggestedName ?? null,
+        input.reason ?? null,
+        JSON.stringify(messageIds)
+      );
+    return this.byId(Number(info.lastInsertRowid));
+  }
+
+  private map(row: any): MemorySuggestion {
+    return { ...row, message_ids: parseJsonArray(row.message_ids).map(Number) };
+  }
+
+  byId(id: number): MemorySuggestion | null {
+    const row = db.prepare('SELECT * FROM memory_entity_suggestions WHERE id = ?').get(id);
+    return row ? this.map(row) : null;
+  }
+
+  list(chatId: number, status = 'pending'): MemorySuggestion[] {
+    const rows = db
+      .prepare('SELECT * FROM memory_entity_suggestions WHERE chat_id = ? AND status = ? ORDER BY created_at DESC')
+      .all(chatId, status) as any[];
+    return rows.map((row) => this.map(row));
+  }
+
+  setStatus(id: number, status: 'accepted' | 'dismissed'): void {
+    db.prepare("UPDATE memory_entity_suggestions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(status, id);
   }
 }
 
@@ -932,6 +1067,7 @@ export const memoryChat = new MemoryChatRepository();
 export const memoryFacts = new MemoryFactsRepository();
 export const memoryLinks = new MemoryLinksRepository();
 export const memoryEvents = new MemoryEventsRepository();
+export const memorySuggestions = new MemorySuggestionsRepository();
 export const memoryJobs = new MemoryJobsRepository();
 export const memoryPlans = new MemoryPlansRepository();
 export const memorySeeds = new MemorySeedsRepository();

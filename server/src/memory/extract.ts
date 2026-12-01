@@ -13,7 +13,7 @@
 import db from '../config/database';
 import { llmService } from '../services/llm.service';
 import { parseExtractionOutput, ParsedExtraction } from './contracts';
-import { memoryChat, memoryEntities, memoryEvents, memoryFacts, memoryLinks, MemoryEntity } from './repository';
+import { memoryChat, memoryEntities, memoryEvents, memoryFacts, memoryLinks, memorySuggestions, MemoryEntity } from './repository';
 import { getMemorySettings } from './settings';
 import { extractionInstruction } from './prompts';
 import { buildNameDictionary, refreshProjection, resolveEntityName } from './resolver';
@@ -27,6 +27,8 @@ export interface ExtractionOutcome {
   factsAppended: number;
   linksAdded: number;
   eventsAdded: number;
+  renamesApplied: number;
+  mergeSuggestions: number;
   ambiguous: Array<{ name: string; reason: string }>;
   rejectedLines: string[];
   foreignMessageIds: number[];
@@ -107,6 +109,8 @@ export async function extractNextBatch(
     factsAppended: 0,
     linksAdded: 0,
     eventsAdded: 0,
+    renamesApplied: 0,
+    mergeSuggestions: 0,
     ambiguous: [],
     rejectedLines: [],
     foreignMessageIds: [],
@@ -202,6 +206,75 @@ ${renderMessages(region, options.maxCharsPerMessage ?? 700)}
     touched.add(result.entity.id);
   }
 
+  // Идентичность (§8.2.4): «незнакомка => Алиса». Авто-переименование только
+  // при явном якоре - модель указала сообщение прямо из отрезка. Слияние двух
+  // уже существующих объектов и переименование без якоря уходят в предложение:
+  // ложное слияние молча склеивает две биографии (§8.2.2).
+  for (const identity of parsed.identities) {
+    const oldRes = resolveEntityName(chatId, identity.oldName);
+    const oldEntity = oldRes.status === 'resolved' ? oldRes.entity : null;
+    if (!oldEntity) {
+      outcome.ambiguous.push({ name: identity.oldName, reason: 'ИДЕНТИЧНОСТЬ: старое имя не найдено в словаре' });
+      continue;
+    }
+
+    const newRes = resolveEntityName(chatId, identity.newName, oldEntity.kind);
+    const target = newRes.status === 'resolved' && newRes.entity.id !== oldEntity.id ? newRes.entity : null;
+    const anchor = identity.messageIds.some((id) => whitelist.has(id));
+
+    if (target) {
+      memorySuggestions.add({
+        chatId,
+        kind: 'merge',
+        entityId: oldEntity.id,
+        targetEntityId: target.id,
+        reason: `экстрактор связывает «${identity.oldName}» с «${identity.newName}»`,
+        messageIds: identity.messageIds,
+      });
+      outcome.mergeSuggestions += 1;
+      continue;
+    }
+
+    if (anchor) {
+      const renamed = memoryEntities.rename(oldEntity.id, identity.newName);
+      if (renamed.ok && renamed.entity) {
+        memoryFacts.append({
+          chatId,
+          entityId: renamed.entity.id,
+          kind: 'имя',
+          text: `теперь известна как ${identity.newName}`,
+          messageIds: identity.messageIds.length ? identity.messageIds : [outcome.processedToId!],
+          asOfMessageId: identity.messageIds.length ? Math.max(...identity.messageIds) : outcome.processedToId,
+        });
+        touched.add(renamed.entity.id);
+        outcome.renamesApplied += 1;
+      } else {
+        const clash = memoryEntities.byKey(chatId, oldEntity.kind, identity.newName);
+        if (clash && clash.id !== oldEntity.id) {
+          memorySuggestions.add({
+            chatId,
+            kind: 'merge',
+            entityId: oldEntity.id,
+            targetEntityId: clash.id,
+            reason: 'новое имя уже занято другой сущностью',
+            messageIds: identity.messageIds,
+          });
+          outcome.mergeSuggestions += 1;
+        }
+      }
+    } else {
+      memorySuggestions.add({
+        chatId,
+        kind: 'rename',
+        entityId: oldEntity.id,
+        suggestedName: identity.newName,
+        reason: 'переименование без явного якоря в отрезке',
+        messageIds: identity.messageIds,
+      });
+      outcome.mergeSuggestions += 1;
+    }
+  }
+
   for (const fact of parsed.facts) {
     const resolved = resolve(chatId, fact.entityName, fact.entityKind, outcome);
     if (!resolved) continue;
@@ -232,9 +305,14 @@ ${renderMessages(region, options.maxCharsPerMessage ?? 700)}
   for (const event of parsed.events) {
     const ids = keepWhitelisted(event.messageIds, whitelist, outcome);
     const asOf = ids.length ? Math.max(...ids) : outcome.processedToId!;
-    // Раздел СОБЫТИЕ (§11) участников не несёт: имена персонажей в событии
-    // дописывает экстрактор следующего прохода или человек в редакторе памяти.
+    // Участники события (§8.3): имена из «СОБЫТИЕ: ... участники: A, B» цепляем
+    // к уже заведённым сущностям. То, что не резолвится, resolve помечает в
+    // ambiguous - событие при этом сохраняется, просто без части участников.
     const participants: number[] = [];
+    for (const participantName of event.participants) {
+      const resolved = resolve(chatId, participantName, undefined, outcome);
+      if (resolved && !participants.includes(resolved.id)) participants.push(resolved.id);
+    }
 
     memoryEvents.add({
       chatId,
@@ -247,6 +325,7 @@ ${renderMessages(region, options.maxCharsPerMessage ?? 700)}
       messageIds: ids.length ? ids : [asOf],
     });
     outcome.eventsAdded += 1;
+    for (const participant of participants) touched.add(participant);
   }
 
   for (const heroState of parsed.heroState) {

@@ -79,6 +79,30 @@ export interface MemoryState {
   queue: { running: number; intervalMs: number; enabled: boolean; lastTickAt: string | null; lastError: string | null };
 }
 
+export interface MemorySuggestion {
+  id: number;
+  kind: 'merge' | 'rename';
+  entity_id: number;
+  target_entity_id: number | null;
+  suggested_name: string | null;
+  reason: string | null;
+  message_ids: number[];
+  entityName: string;
+  targetEntityName: string | null;
+}
+
+export interface MemoryChronologyNode {
+  type: 'fact' | 'event';
+  id: number;
+  kind: string;
+  text: string;
+  detail?: string | null;
+  asOfMessageId: number | null;
+  refs: number[];
+  superseded: boolean;
+  createdAt: string | null;
+}
+
 export interface Message {
   id: number;
   chat_id: number;
