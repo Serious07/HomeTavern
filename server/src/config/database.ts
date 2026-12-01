@@ -503,4 +503,23 @@ try {
   }
 }
 
+// Миграция: индексы по чату в messages.
+//
+// Индексов по чату здесь не было вовсе: любой выбор сообщений одного чата
+// (окно для генерации, статистика контекста, извлечение памяти) — полный скан
+// по сообщениям всех чатов. idx_messages_chat_hidden нужен отдельно от
+// idx_messages_chat_id: он покрывает «окно последних видимых»
+// (chat_id = ? AND hidden = 0 ORDER BY id DESC LIMIT n) — при фиксированных
+// chat_id и hidden строки идут в порядке rowid, поэтому ORDER BY id DESC
+// отдаётся обратной прокруткой индекса без временного дерева сортировки.
+try {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id);
+    CREATE INDEX IF NOT EXISTS idx_messages_chat_hidden ON messages(chat_id, hidden);
+  `);
+  console.log('[Database] messages chat indexes checked/created');
+} catch (error) {
+  console.error('[Database] messages indexes migration error:', error);
+}
+
 export default db;

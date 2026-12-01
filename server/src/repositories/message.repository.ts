@@ -55,6 +55,35 @@ export class MessageRepository {
   }
 
   /**
+   * Окно последних видимых сообщений чата.
+   *
+   * Чем отличается от getMessagesByChatId(): тот выбирает всю историю и на
+   * больших чатах платит и временем, и памятью. Окно читает только нужное и
+   * опирается на idx_messages_chat_hidden (chat_id, hidden), поэтому
+   * ORDER BY id DESC — обратная прокрутка индекса, без сортировки.
+   *
+   * beforeId — сдвиг окна: вернуть сообщения строго раньше этого id.
+   * Порядок возврата — хронологический (ASC), как у остальных методов.
+   */
+  getWindowByChatId(chatId: number, limit: number, beforeId?: number): Message[] {
+    const rows = beforeId === undefined
+      ? db.prepare(`
+          SELECT * FROM messages
+          WHERE chat_id = ? AND hidden = 0
+          ORDER BY id DESC
+          LIMIT ?
+        `).all(chatId, limit)
+      : db.prepare(`
+          SELECT * FROM messages
+          WHERE chat_id = ? AND hidden = 0 AND id < ?
+          ORDER BY id DESC
+          LIMIT ?
+        `).all(chatId, beforeId, limit);
+
+    return (rows as Message[]).reverse();
+  }
+
+  /**
    * Получение сообщения по ID
    */
   getMessageById(id: number): Message | undefined {
