@@ -1117,7 +1117,19 @@ export class LLMService {
         // верхнеуровневое поле оставляем для провайдеров, которые понимают только его.
         body.reasoning_effort = effort;
       } else if (overrides.reasoning === false) {
-        chatTemplateKwargs.enable_thinking = false;
+        if (this.supportsChatTemplateKwargs()) {
+          chatTemplateKwargs.enable_thinking = false;
+        } else {
+          // Облачный API (OpenAI, OpenRouter, Google AI, роутеры): chat_template_kwargs
+          // - расширение llama.cpp-семейства, сюда оно не дойдёт, и выключать
+          // размышление надо верхнеуровневыми полями. Отправляются оба ходовых
+          // написания: reasoning_effort:"none" (Ollama /v1, роутеры, OpenRouter) и
+          // объект OpenRouter reasoning:{enabled:false} (часть моделей на OpenRouter
+          // понимает только его). Модели с обязательным размышлением отвечают на
+          // "none" своей 400 - это видно в ленте памяти, рубильник откатывается в UI.
+          body.reasoning_effort = 'none';
+          body.reasoning = { enabled: false };
+        }
       }
     } else if (thinkingControl === 'chat_template_kwargs') {
       // Историческое поведение: явный переключатель мышления
@@ -2310,6 +2322,14 @@ export class LLMService {
     // размышлением. Стрим обязателен (§11) - иначе лента прогресса нечем кормится,
     // и латентность от этого не страдает: генерация та же, не буферизуется только
     // целиком до разбора.
+    // При явном выключении размышления нужно знать тип эндпоинта (llama.cpp-семейство
+    // или облако - см. buildChatRequestBody): /props мог ещё не опрашиваться, если
+    // память работает до первого основного ответа. Зонд кэширован и недолг.
+    const effectiveThinkingControl = options.thinkingControl ?? this.thinkingControl;
+    if (options.reasoning === false && effectiveThinkingControl !== 'none' && effectiveThinkingControl !== 'chat_template_kwargs') {
+      await this.probeChatTemplate();
+    }
+
     const body = this.buildChatRequestBody(
       messages,
       options.maxTokens ?? 512,
@@ -2388,9 +2408,11 @@ export interface AuxGenerationOptions {
   reasoningBudgetTokens?: number;
   /**
    * Размышление этого вспомогательного прохода (настройка memory_reasoning).
-   * false = thinking выключается полностью (без reasoning_effort и бюджета,
-   * hybrid-моделям уходит enable_thinking:false); undefined/true = как у
-   * активного подключения. Включить поверх выключенного подключения нельзя.
+   * false = thinking выключается полностью: на движках llama.cpp-семейства уходит
+   * chat_template_kwargs.enable_thinking:false, на облачных API - верхнеуровневые
+   * reasoning_effort:"none" и reasoning:{enabled:false}; бюджет thinking при этом
+   * не отправляется. undefined/true = как у активного подключения. Включить поверх
+   * выключенного подключения нельзя.
    */
   reasoning?: boolean;
   /** 'reasoning_effort' | 'chat_template_kwargs' | иное значение = размышление не трогать. */
