@@ -49,6 +49,10 @@ const StreamingResponse: React.FC<StreamingResponseProps> = ({
    * иначе «исчезнувший» текст выглядит как баг клиента.
    */
   const [repetitionNotice, setRepetitionNotice] = useState<string | null>(null);
+  // Что сейчас делает режим «Память» до первого токена (§13): собрать индекс,
+  // прогнать композер, подогнать окно. Покажем это вместо «Печатает...», чтобы
+  // пауза в несколько секунд не выглядела зависшим стримом.
+  const [memoryPhase, setMemoryPhase] = useState<string | null>(null);
   // Локальное состояние только если не передано внешнее
   const [internalShowThinking, setInternalShowThinking] = useState(false);
   
@@ -338,6 +342,7 @@ const StreamingResponse: React.FC<StreamingResponseProps> = ({
     eventSource.addEventListener('stream_restart', () => {
       contentRef.current = '';
       reasoningContentRef.current = '';
+      setMemoryPhase(null);
       flushTokensNow();
     });
 
@@ -351,6 +356,25 @@ const StreamingResponse: React.FC<StreamingResponseProps> = ({
         );
       } catch (err) {
         // Ignore parse errors
+      }
+    });
+
+    // === События режима «Память» (§13) ===
+    eventSource.addEventListener('memory_phase', (event: MessageEvent) => {
+      try {
+        const data = JSON.parse(event.data);
+        setMemoryPhase(data.detail || data.phase || 'готовлю память');
+      } catch {
+        /* ignore */
+      }
+    });
+
+    eventSource.addEventListener('memory_unavailable', (event: MessageEvent) => {
+      try {
+        const data = JSON.parse(event.data);
+        setMemoryPhase(`память недоступна: ${data.message || data.reason}`);
+      } catch {
+        /* ignore */
       }
     });
 
@@ -505,7 +529,9 @@ const StreamingResponse: React.FC<StreamingResponseProps> = ({
               <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce delay-100"></span>
               <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce delay-200"></span>
             </div>
-          <span className="text-sm text-gray-400">Печатает...</span>
+          <span className={`text-sm ${!content && memoryPhase ? 'text-emerald-400' : 'text-gray-400'}`}>
+            {!content && memoryPhase ? memoryPhase : 'Печатает...'}
+          </span>
         </div>
       )}
 

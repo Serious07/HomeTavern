@@ -15,6 +15,7 @@ import ChatInputArea from '../components/chat/ChatInputArea';
 import MobileMessageInputModal from '../components/chat/MobileMessageInputModal';
 import QuickReplyModal from '../components/chat/QuickReplyModal';
 import ContextStatsDisplay from '../components/chat/ContextStatsDisplay';
+import MemoryPanel from '../components/chat/MemoryPanel';
 import { useContextStats } from '../hooks/useContextStats';
 import { useCompression } from '../hooks/useCompression';
 import { EditBlockModal } from '../components/chat/EditBlockModal';
@@ -86,6 +87,7 @@ const ChatPage: React.FC = () => {
   
   const [chats, setChats] = useState<Chat[]>([]);
   const [currentChat, setCurrentChat] = useState<Chat | null>(null);
+  const [showMemoryPanel, setShowMemoryPanel] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [characters, setCharacters] = useState<Character[]>([]);
   const [isSending, setIsSending] = useState(false);
@@ -1517,6 +1519,17 @@ const ChatPage: React.FC = () => {
               >
                 <DownloadFileIcon className="w-5 h-5" />
               </button>
+              {currentChat?.context_mode === 'memory' && (
+                <button
+                  onClick={() => setShowMemoryPanel(true)}
+                  className="p-2 text-emerald-400 hover:text-emerald-300 hover:bg-emerald-900/30 rounded-lg transition"
+                  title="Память чата"
+                >
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
+                  </svg>
+                </button>
+              )}
               {currentChat && (
                 <button
                   onClick={() => setShowDeleteConfirm(true)}
@@ -1563,6 +1576,17 @@ const ChatPage: React.FC = () => {
               >
                 <DownloadFileIcon className="w-5 h-5" />
               </button>
+              {currentChat?.context_mode === 'memory' && (
+                <button
+                  onClick={() => setShowMemoryPanel(true)}
+                  className="p-2 text-emerald-400 hover:text-emerald-300 hover:bg-emerald-900/30 rounded-lg transition"
+                  title="Память чата"
+                >
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
+                  </svg>
+                </button>
+              )}
               {currentChat && (
                 <button
                   onClick={() => setShowDeleteConfirm(true)}
@@ -1583,6 +1607,9 @@ const ChatPage: React.FC = () => {
             <div className="w-full px-4 py-2 border-b border-gray-700/30 context-stats-container">
               <ContextStatsDisplay stats={contextStats} isLoading={isContextLoading} />
             </div>
+          )}
+          {showMemoryPanel && currentChat?.context_mode === 'memory' && (
+            <MemoryPanel chatId={currentChat.id} onClose={() => setShowMemoryPanel(false)} />
           )}
         </div>
 

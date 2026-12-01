@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { Character, CharacterGreeting, Chat, Message, Hero, SystemPrompt, LlmConnection, LlmConnectionCreate, LlmConnectionUpdate, LlmTestResult } from '../types';
+import { Character, CharacterGreeting, Chat, Message, Hero, SystemPrompt, LlmConnection, LlmConnectionCreate, LlmConnectionUpdate, LlmTestResult, MemoryState, MemoryEntity } from '../types';
 import { STORAGE_KEYS } from '../constants/storage';
 
 // Context API types
@@ -100,7 +100,7 @@ export const charactersApi = {
 export const chatsApi = {
   getAll: () => api.get<Chat[]>('/chats'),
   getById: (id: number) => api.get<Chat>(`/chats/${id}`),
-  create: (data: { character_id: number; title?: string }) =>
+  create: (data: { character_id: number; title?: string; context_mode?: 'full' | 'memory' }) =>
     api.post<Chat>('/chats', data),
   update: (id: number, data: Partial<Chat>) =>
     api.put<Chat>(`/chats/${id}`, data),
@@ -116,6 +116,39 @@ export const chatsApi = {
     api.post<Message>(`/chats/${chatId}/messages/${messageId}/translate`),
   translateMessageBidirectional: (chatId: number, messageId: number, data: { content?: string; translated_content?: string }) =>
     api.put<Message>(`/chats/${chatId}/messages/${messageId}/translate-bidirectional`, data),
+};
+
+// Memory API (режим «Память», §13)
+export const memoryApi = {
+  state: (chatId: number) => api.get<MemoryState>(`/memory/state/${chatId}`),
+  setMode: (chatId: number, mode: 'full' | 'memory') =>
+    api.post<{ chatId: number; contextMode: string }>(`/memory/mode/${chatId}`, { mode }),
+  buildSeed: (chatId: number, callLlm = true) =>
+    api.post(`/memory/seed/${chatId}`, { callLlm }),
+  seedPreview: (chatId: number) => api.get(`/memory/seed/${chatId}/preview`),
+  lockSeed: (chatId: number) => api.post(`/memory/seed/${chatId}/lock`, {}),
+  updateSeed: (chatId: number, promptText: string) =>
+    api.put(`/memory/seed/${chatId}`, { promptText }),
+  entities: (chatId: number, kind?: string) =>
+    api.get<{ entities: MemoryEntity[]; counts: Array<{ kind: string; status: string; count: number }> }>(
+      `/memory/entities/${chatId}${kind ? `?kind=${kind}` : ''}`
+    ),
+  timeline: (chatId: number, limit = 100) =>
+    api.get<{ events: any[] }>(`/memory/timeline/${chatId}?limit=${limit}`),
+  search: (chatId: number, query: string) =>
+    api.post(`/memory/search/${chatId}`, { query }),
+  backfill: (chatId: number, recentFirst = 60) =>
+    api.post(`/memory/index/${chatId}`, { recentFirst }),
+  extract: (chatId: number) => api.post(`/memory/extract/${chatId}`),
+  pauseJobs: (chatId: number) => api.post(`/memory/jobs/pause/${chatId}`),
+  resumeJobs: (chatId: number, runAfterMs = 0) =>
+    api.post(`/memory/jobs/resume/${chatId}`, { runAfterMs }),
+  latestPlan: (chatId: number) => api.get(`/memory/plan/${chatId}/latest`),
+  // SSE-лента процессов (§15.2): адрес для new EventSource (токен в query).
+  streamUrl: (chatId: number) => {
+    const token = localStorage.getItem(STORAGE_KEYS.TOKEN);
+    return token ? `/api/memory/index/${chatId}/stream?token=${token}` : `/api/memory/index/${chatId}/stream`;
+  },
 };
 
 // Hero API

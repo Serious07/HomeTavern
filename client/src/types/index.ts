@@ -29,13 +29,54 @@ export interface User {
   created_at?: string;
 }
 
+export type ContextMode = 'full' | 'memory';
+
 export interface Chat {
   id: number;
   character_id: number;
   user_id: number;
   title?: string;
+  context_mode?: ContextMode;
   created_at: string;
   updated_at: string;
+}
+
+// === Режим «Память» (§13 API) ===
+
+export interface MemoryEntity {
+  id: number;
+  chat_id: number;
+  kind: 'npc' | 'hero' | 'location' | 'item' | 'faction' | string;
+  name: string;
+  aliases: string[];
+  brief: string | null;
+  status: 'active' | string;
+}
+
+export interface MemoryState {
+  enabled: boolean;
+  chatId: number;
+  contextMode: ContextMode;
+  seed: { id: number; version: number; status: string; hash: string; updatedAt: string } | null;
+  lockedSeedId: number | null;
+  ready: boolean;
+  progress: { lastExtractedMessageId: number | null; briefVersion: number };
+  counts: {
+    entities: number;
+    facts: { total: number; active: number };
+    links: number;
+    events: number;
+    jobs: { queued: number; running: number; done: number; failed: number; paused: number; total: number };
+  };
+  entityKinds: Array<{ kind: string; count: number }>;
+  lastPlan: {
+    id: number;
+    createdAt: string;
+    tokensMemory: number;
+    tokensWindow: number;
+    fallbackReason: string | null;
+  } | null;
+  queue: { running: number; intervalMs: number; enabled: boolean; lastTickAt: string | null; lastError: string | null };
 }
 
 export interface Message {

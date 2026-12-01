@@ -32,6 +32,10 @@ const CharactersPage: React.FC = () => {
   const [greetingSelectionGreetings, setGreetingSelectionGreetings] = useState<CharacterGreeting[]>([]);
   const [greetingSelectionLoading, setGreetingSelectionLoading] = useState(false);
 
+  // Режим новых чатов: обычный (вся история в контексте) или «Память»
+  // (сид + сжатая память вместо всей переписки). Влияет только на создание.
+  const [newChatMemoryMode, setNewChatMemoryMode] = useState(false);
+
   const fetchCharacters = useCallback(async () => {
     try {
       setIsLoading(true);
@@ -161,6 +165,7 @@ const CharactersPage: React.FC = () => {
       const body: any = {
         character_id: characterId,
         title: `Чат с ${characters.find(c => c.id === characterId)?.name || 'персонажа'}`,
+        context_mode: newChatMemoryMode ? 'memory' : 'full',
       };
       if (greetingIndex !== undefined) {
         body.greeting_index = greetingIndex;
@@ -232,6 +237,26 @@ const CharactersPage: React.FC = () => {
     <div className="min-h-screen bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900">
       {/* Header */}
       <AppHeader title="Персонажи" />
+
+      {/* Переключатель режима новых чатов */}
+      <div className="px-4 pt-3">
+        <div className="inline-flex items-center gap-2 rounded-lg bg-gray-800/60 px-3 py-1.5 text-sm">
+          <span className="text-gray-400">Новые чаты:</span>
+          <button
+            onClick={() => setNewChatMemoryMode(false)}
+            className={`px-2 py-0.5 rounded ${!newChatMemoryMode ? 'bg-cyan-700 text-white' : 'text-gray-400 hover:text-gray-200'}`}
+          >
+            обычный
+          </button>
+          <button
+            onClick={() => setNewChatMemoryMode(true)}
+            className={`px-2 py-0.5 rounded ${newChatMemoryMode ? 'bg-emerald-700 text-white' : 'text-gray-400 hover:text-gray-200'}`}
+            title="Сид + сжатая память вместо всей переписки"
+          >
+            память
+          </button>
+        </div>
+      </div>
 
       {/* Main content */}
       <div className="container mx-auto px-4 py-8 pb-24 md:pb-8">
