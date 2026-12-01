@@ -10,7 +10,7 @@
 import { contextService } from '../services/context.service';
 import { llmService, MemoryStreamAssembly, isDialogTaggingEnabled } from '../services/llm.service';
 import { assemblePrompt, AssembledPrompt } from './assembly';
-import { ComposerResult, composeMemory } from './composer';
+import { ComposerResult, buildInitialMaterial, composeMemory } from './composer';
 import { memoryEventsHub } from './events';
 import { memoryChat, memoryJobs, memoryPlans, memorySeeds } from './repository';
 import { getMemorySettings, MemorySettings } from './settings';
@@ -117,6 +117,66 @@ export async function prepareMemoryTurn(
     planId: plan.id,
     contextLimit,
     settings,
+  };
+}
+
+export interface MemoryPromptPreview {
+  ok: true;
+  seedStatus: string;
+  systemPrompt: string;
+  memoryBlock: string;
+  tokens: { seed: number; memory: number; window: number };
+  budget: number;
+  trimmed: string[];
+  contextLimit: number;
+}
+
+export interface MemoryPromptPreviewFailure {
+  ok: false;
+  reason: 'no-chat' | 'no-seed';
+  message: string;
+}
+
+/**
+ * Предпросмотр собираемого системного промпта чата (§4): сид + блок `[ПАМЯТЬ]`
+ * в том виде, в каком они уходят в модель. Без итераций агента - берётся
+ * детерминированное ядро подбора (hero + упомянутые в окне + открытые нити),
+ * поэтому просмотр дешёвый и воспроизводимый; он честен про статичную часть и
+ * текущее состояние памяти, но не повторяет разовые запросы агента к ленте.
+ */
+export async function previewAssembledPrompt(
+  chatId: number,
+  userId: number
+): Promise<MemoryPromptPreview | MemoryPromptPreviewFailure> {
+  const state = memoryChat.state(chatId);
+  if (!state) return { ok: false, reason: 'no-chat', message: 'Чат не найден' };
+
+  const seed = memorySeeds.locked(chatId) ?? memorySeeds.current(chatId);
+  if (!seed) return { ok: false, reason: 'no-seed', message: 'У чата ещё нет сида - подготовь чат' };
+
+  const settings = getMemorySettings(userId);
+  const contextLimit = await resolveContextLimit(chatId, userId, settings);
+  const { window, material } = buildInitialMaterial(chatId, settings);
+
+  const assembled = assemblePrompt({
+    seedText: seed.prompt_text,
+    material,
+    window,
+    userMessage: '',
+    contextLimit,
+    settings,
+    includeFormattingInstruction: isDialogTaggingEnabled(userId),
+  });
+
+  return {
+    ok: true,
+    seedStatus: seed.status,
+    systemPrompt: assembled.messages.find((message) => message.role === 'system')?.content ?? '',
+    memoryBlock: assembled.memoryBlock,
+    tokens: { seed: assembled.tokensSeed, memory: assembled.tokensMemory, window: assembled.tokensWindow },
+    budget: assembled.memoryBudget,
+    trimmed: assembled.trimmed,
+    contextLimit,
   };
 }
 

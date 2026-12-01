@@ -94,7 +94,12 @@ const renderMessages = (rows: MessageRow[], maxCharsPerMessage: number): string 
 export async function extractNextBatch(
   chatId: number,
   userId: number,
-  options: { signal?: AbortSignal; onToken?: (token: string) => void; maxCharsPerMessage?: number } = {}
+  options: {
+    signal?: AbortSignal;
+    onToken?: (token: string) => void;
+    onReasoning?: (token: string) => void;
+    maxCharsPerMessage?: number;
+  } = {}
 ): Promise<ExtractionOutcome> {
   const startedAt = Date.now();
   const settings = getMemorySettings(userId);
@@ -170,6 +175,7 @@ ${renderMessages(region, options.maxCharsPerMessage ?? 700)}
     reasoningBudgetTokens: settings.reasoning_budget_extractor,
     signal: options.signal,
     onToken: options.onToken,
+    onReasoning: options.onReasoning,
     onUsage: (raw: any) => {
       usage.promptTokens = raw?.prompt_tokens ?? null;
       usage.completionTokens = raw?.completion_tokens ?? null;
@@ -431,6 +437,8 @@ export async function backfillChat(
     budgetMs?: number;
     shouldStop?: () => boolean;
     onProgress?: (progress: BackfillProgress) => void;
+    onToken?: (token: string) => void;
+    onReasoning?: (token: string) => void;
     signal?: AbortSignal;
   } = {}
 ): Promise<BackfillProgress> {
@@ -463,7 +471,11 @@ export async function backfillChat(
       break;
     }
 
-    const outcome = await extractNextBatch(chatId, userId, { signal: options.signal });
+    const outcome = await extractNextBatch(chatId, userId, {
+      signal: options.signal,
+      onToken: options.onToken,
+      onReasoning: options.onReasoning,
+    });
     if (outcome.skippedReason === 'новых сообщений нет') {
       progress.caughtUp = true;
       progress.stoppedReason = 'caught up';

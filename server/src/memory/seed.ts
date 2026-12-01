@@ -55,6 +55,19 @@ const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8
 
 const clean = (value: string | null | undefined): string => (value ?? '').trim();
 
+/**
+ * Однострочный бриф из профиля ГГ: схлопываем переносы и обрываем на внятной
+ * границе. Иначе карточка ГГ остаётся с 12-словным дескриптором модели, а
+ * собственное описание героя пользователя нигде в памяти не видно (§8.2).
+ */
+const heroBriefFromProfile = (profile: string, limit = 280): string => {
+  const oneLine = (profile ?? '').replace(/\s+/g, ' ').trim();
+  if (oneLine.length <= limit) return oneLine;
+  const cut = oneLine.slice(0, limit);
+  const sentence = cut.lastIndexOf('.');
+  return (sentence > 80 ? cut.slice(0, sentence + 1) : cut.slice(0, cut.lastIndexOf(' ') > 80 ? cut.lastIndexOf(' ') : limit)).trim();
+};
+
 export function collectSeedSources(chatId: number, userId: number, characterId: number): SeedSources {
   const character = characterRepository.getCharacterById(characterId) as any;
   const hero = heroVariationRepository.getActiveHeroVariationByUserId(userId);
@@ -127,7 +140,13 @@ export function assembleSeedText(sources: SeedSources): string {
 export async function buildSeed(
   chatId: number,
   userId: number,
-  options: { callLlm?: boolean; autoLock?: boolean; signal?: AbortSignal; onToken?: (token: string) => void } = {}
+  options: {
+    callLlm?: boolean;
+    autoLock?: boolean;
+    signal?: AbortSignal;
+    onToken?: (token: string) => void;
+    onReasoning?: (token: string) => void;
+  } = {}
 ): Promise<SeedDraft> {
   const startedAt = Date.now();
   const settings = getMemorySettings(userId);
@@ -171,6 +190,7 @@ export async function buildSeed(
         reasoningBudgetTokens: settings.reasoning_budget_merge,
         signal: options.signal,
         onToken: options.onToken,
+        onReasoning: options.onReasoning,
         onUsage: (raw: any) => {
           usage.promptTokens = raw?.prompt_tokens ?? null;
           usage.completionTokens = raw?.completion_tokens ?? null;
@@ -182,17 +202,36 @@ export async function buildSeed(
   }
 
   let entitiesCreated = 0;
+  const heroBrief = heroBriefFromProfile(sources.hero.profile);
+  let heroSeen = false;
   for (const entity of parsed.entities) {
+    const isHero = entity.kind === 'hero';
+    if (isHero) heroSeen = true;
     const result = memoryEntities.upsert({
       chatId,
       kind: entity.kind,
       name: entity.name,
       aliases: entity.aliases,
-      brief: entity.descriptor,
+      brief: isHero && heroBrief ? heroBrief : entity.descriptor,
       source: 'card',
       sourceHash: sourcesHash,
     });
     if (result.created) entitiesCreated += 1;
+  }
+
+  // ГГ обязана существовать и быть описанной даже если модель упустила её строку:
+  // иначе карточка героя пустая, а весь смысл профиля теряется (§8.2).
+  if (!heroSeen && (sources.hero.profile || sources.hero.name)) {
+    const created = memoryEntities.upsert({
+      chatId,
+      kind: 'hero',
+      name: sources.hero.name || 'ГГ',
+      aliases: [],
+      brief: heroBrief || 'главный герой',
+      source: 'card',
+      sourceHash: sourcesHash,
+    });
+    if (created.created) entitiesCreated += 1;
   }
 
   const seed = memorySeeds.create({

@@ -25,6 +25,7 @@ import {
   memorySuggestions,
 } from '../memory/repository';
 import { describeMemorySettings, getMemorySettings, memoryEnabled, setMemorySetting } from '../memory/settings';
+import { previewAssembledPrompt } from '../memory/turn';
 
 const router = Router();
 
@@ -156,6 +157,22 @@ router.get('/seed/:chatId/preview', authenticate, (req: AuthenticatedRequest, re
     sources: seed.sources_json,
     model: seed.model,
   });
+});
+
+router.get('/prompt/:chatId', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const access = ownChat(req, res, req.params.chatId);
+    if (!access) return;
+
+    const preview = await previewAssembledPrompt(access.chatId, access.userId);
+    if (!preview.ok) {
+      return res.status(preview.reason === 'no-seed' ? 409 : 404).json({ error: preview.message });
+    }
+    res.json(preview);
+  } catch (error) {
+    console.error('[memory] Не удалось собрать предпросмотр системного промпта:', error);
+    res.status(500).json({ error: 'не удалось собрать предпросмотр системного промпта' });
+  }
 });
 
 router.post('/seed/:chatId/lock', authenticate, (req: AuthenticatedRequest, res: Response) => {

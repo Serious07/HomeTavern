@@ -1,12 +1,38 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../contexts/AuthContext';
-import { api, quickRepliesApi, llmConnectionsApi } from '../services/api';
+import { api, quickRepliesApi, llmConnectionsApi, memoryApi } from '../services/api';
 import AppHeader from '../components/common/AppHeader';
 import { getVisibleMessageLimit, setVisibleMessageLimit } from '../components/chat/MessageList';
 import { CompressionMethod } from '../types/compression';
 import { LlmConnection } from '../types';
 import { DEFAULT_QUICK_REPLIES, MAX_QUICK_REPLIES } from '../constants/quickReplies';
+
+interface MemorySettingRow {
+  key: string;
+  value: string | number | boolean;
+  default: string | number | boolean;
+}
+
+// Числовые параметры режима «Память», которые пользователь может крутить (§17).
+// Ключа здесь нет = настраиваемые, но не выставляем (например, seed_auto_lock - служебный).
+const MEMORY_ROWS: Array<{ key: string; label: string; hint?: string; step?: number; min?: number }> = [
+  { key: 'memory_reasoning_budget_composer', label: 'Мышление композера, токенов', hint: 'Размышление при подборе памяти на ответ.' },
+  { key: 'memory_reasoning_budget_extractor', label: 'Мышление экстрактора, токенов', hint: 'Размышление при извлечении фактов из переписки.' },
+  { key: 'memory_reasoning_budget_merge', label: 'Мышление сида/слияния, токенов', hint: 'Размышление при посеве мира и слиянии сущностей.' },
+  { key: 'memory_composer_max_tokens', label: 'Ответ композера, макс. токенов', hint: 'Должен быть больше бюджета мышления композера.' },
+  { key: 'memory_composer_timeout_ms', label: 'Таймаут композера, мс' },
+  { key: 'memory_window_pairs', label: 'Пар переписки в окне', min: 1 },
+  { key: 'memory_window_min_tokens', label: 'Окно, мин. токенов' },
+  { key: 'memory_window_max_tokens', label: 'Окно, макс. токенов' },
+  { key: 'memory_memory_budget_ratio', label: 'Доля контекста на память (0–1)', step: 0.05, min: 0.05 },
+  { key: 'memory_index_active_limit', label: 'Активных сущностей в индексе' },
+  { key: 'memory_extract_batch_pairs', label: 'Пар за батч извлечения', min: 1 },
+  { key: 'memory_extract_min_chars', label: 'Мин. символов для извлечения' },
+  { key: 'memory_read_messages_max', label: 'Сообщений на чтение за ход', min: 1 },
+  { key: 'memory_loop_max_iterations', label: 'Макс. итераций агента', min: 1 },
+  { key: 'memory_loop_max_tokens_read', label: 'Прочитано токенов за ход, лимит' },
+];
 
 // 3.1: Supported languages for translation
 export const SUPPORTED_LANGUAGES = [
@@ -100,6 +126,51 @@ const SettingsPage: React.FC = () => {
   const [quickRepliesLoading, setQuickRepliesLoading] = useState<boolean>(false);
   const [quickRepliesSaved, setQuickRepliesSaved] = useState<boolean>(false);
   const [quickRepliesError, setQuickRepliesError] = useState<string | null>(null);
+
+  // Настройки режима «Память» (§17): единый GET со всеми ключами и дефолтами.
+  const [memorySettings, setMemorySettings] = useState<MemorySettingRow[]>([]);
+  const [memoryDraft, setMemoryDraft] = useState<Record<string, string>>({});
+  const [memoryLoading, setMemoryLoading] = useState<boolean>(true);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [memorySavedKey, setMemorySavedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const { data } = await memoryApi.settings();
+        if (!alive) return;
+        setMemorySettings(data.settings ?? []);
+        setMemoryError(null);
+      } catch (err) {
+        if (alive) setMemoryError('не удалось загрузить настройки памяти');
+      } finally {
+        if (alive) setMemoryLoading(false);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const saveMemorySetting = useCallback(async (key: string, value: string | number | boolean) => {
+    try {
+      const { data } = await memoryApi.setSetting(key, value);
+      setMemorySettings(data.settings ?? []);
+      // Сбрасываем черновик: сервер вернул значение после клампинга - поле должно
+      // показать авторитетное значение, а не набранный вручную выход за диапазон.
+      setMemoryDraft((d) => {
+        const next = { ...d };
+        delete next[key];
+        return next;
+      });
+      setMemoryError(null);
+      setMemorySavedKey(key);
+      window.setTimeout(() => setMemorySavedKey((cur) => (cur === key ? null : cur)), 1500);
+    } catch (err: any) {
+      setMemoryError(err?.response?.data?.error ?? 'не удалось сохранить настройку');
+    }
+  }, []);
 
   useEffect(() => {
     setLimitInput(String(visibleMessageLimit));
@@ -660,6 +731,114 @@ const SettingsPage: React.FC = () => {
                   />
                 </button>
               </div>
+            </div>
+
+            {/* Memory mode section (режим «Память», §17) */}
+            <div className="bg-gray-800/50 rounded-2xl border border-gray-700 p-6">
+              <h2 className="text-xl font-bold text-white mb-2">Память</h2>
+              <p className="text-sm text-gray-400 mb-6">
+                Параметры фоновой памяти для чатов в режиме «Память»: бюджеты размышления
+                вспомогательных проходов, размер окна и подбора. Значения применяются ко всем
+                память-чатам сразу.
+              </p>
+
+              {memoryError && (
+                <div className="text-sm text-red-300 bg-red-950/40 rounded-lg px-3 py-2 mb-4">{memoryError}</div>
+              )}
+
+              {memoryLoading ? (
+                <div className="text-sm text-gray-500">Загрузка настроек памяти…</div>
+              ) : memorySettings.length === 0 ? (
+                <div className="text-sm text-gray-500">Режим «Память» недоступен.</div>
+              ) : (
+                <div className="space-y-4">
+                  {(() => {
+                    const mode = memorySettings.find((s) => s.key === 'memory_default_mode');
+                    if (!mode) return null;
+                    const value = String(memoryDraft['memory_default_mode'] ?? mode.value);
+                    return (
+                      <div className="flex items-center justify-between gap-4">
+                        <div>
+                          <p className="text-gray-300 font-medium">Режим нового чата по умолчанию</p>
+                          <p className="text-sm text-gray-400 mt-1">
+                            Какой контекст выбирают чаты при создании: полную историю или режим «Память».
+                          </p>
+                        </div>
+                        <select
+                          value={value}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setMemoryDraft((d) => ({ ...d, memory_default_mode: v }));
+                            void saveMemorySetting('memory_default_mode', v);
+                          }}
+                          className="px-3 py-2 bg-gray-700/50 border border-gray-600 rounded-lg text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        >
+                          <option value="full">Полная история</option>
+                          <option value="memory">Память</option>
+                        </select>
+                      </div>
+                    );
+                  })()}
+
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    {MEMORY_ROWS.map((row) => {
+                      const found = memorySettings.find((s) => s.key === row.key);
+                      if (!found) return null;
+                      const valueStr = String(found.value);
+                      const inputVal = memoryDraft[row.key] ?? valueStr;
+                      const isDefault = valueStr === String(found.default);
+                      return (
+                        <div key={row.key} className="flex flex-col gap-1">
+                          <label className="block text-sm font-medium text-gray-300">{row.label}</label>
+                          {row.hint && <p className="text-xs text-gray-500">{row.hint}</p>}
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="number"
+                              value={inputVal}
+                              min={row.min}
+                              step={row.step ?? 1}
+                              onChange={(e) => setMemoryDraft((d) => ({ ...d, [row.key]: e.target.value }))}
+                              onBlur={() => {
+                                const raw = memoryDraft[row.key];
+                                if (raw === undefined) return;
+                                const num = Number(raw);
+                                if (!Number.isFinite(num)) {
+                                  setMemoryDraft((d) => {
+                                    const next = { ...d };
+                                    delete next[row.key];
+                                    return next;
+                                  });
+                                  return;
+                                }
+                                if (row.min !== undefined && num < row.min) return;
+                                void saveMemorySetting(row.key, num);
+                              }}
+                              className="w-28 px-3 py-2 bg-gray-700/50 border border-gray-600 rounded-lg text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            />
+                            {!isDefault && (
+                              <button
+                                onClick={() => {
+                                  setMemoryDraft((d) => {
+                                    const next = { ...d };
+                                    delete next[row.key];
+                                    return next;
+                                  });
+                                  void saveMemorySetting(row.key, found.default);
+                                }}
+                                className="text-xs px-2 py-1 rounded bg-gray-700 hover:bg-gray-600 text-gray-300"
+                                title={`Сбросить к ${String(found.default)}`}
+                              >
+                                ↺ {String(found.default)}
+                              </button>
+                            )}
+                            {memorySavedKey === row.key && <span className="text-xs text-emerald-400">сохранено</span>}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Translation section */}

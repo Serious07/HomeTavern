@@ -124,9 +124,25 @@ export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMem
   }, [chatId, enabled, refresh]);
 
   const ready = Boolean(state?.ready);
-  const stateBusy = (state?.counts.jobs.running ?? 0) > 0 || (state?.queue.running ?? 0) > 0;
+  // queued тоже даёт занятость: цепочка «сид → бэкфилл → извлечение» ставит
+  // следующую задачу в очередь до финала текущей, и без queued лента мигала бы
+  // пустотой между задачами (5-секундный тик очереди виден как «готово»).
+  const stateBusy =
+    (state?.counts.jobs.running ?? 0) > 0 ||
+    (state?.counts.jobs.queued ?? 0) > 0 ||
+    (state?.queue.running ?? 0) > 0;
   const busy = enabled && (liveBusy || stateBusy);
   const blockSend = enabled && (busy || !ready);
+
+  // Осели - убираем хвост и подпись, чтобы «бегущая строка» не висела после
+  // завершения LLM. Ошибку не трогаем: её пользователь должен разбирать.
+  useEffect(() => {
+    if (!busy) {
+      tailRef.current = '';
+      setTail('');
+      setPhase(null);
+    }
+  }, [busy]);
 
   return { enabled, state, loaded, busy, ready, phase, tail, blockSend, error, refresh };
 }

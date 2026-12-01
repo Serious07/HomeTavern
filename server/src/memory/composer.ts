@@ -78,6 +78,54 @@ export interface ComposerResult {
 
 export type AuxCall = (messages: Array<{ role: string; content: string }>) => Promise<string>;
 
+/**
+ * Детерминированное ядро подбора памяти: окно + активированные карточки до
+ * итераций агента. Вынесено из composeMemory, чтобы «предпросмотр системного
+ * промпта» показывал ровно то же состояние, с которого стартует реальный цикл,
+ * - и чтобы оба пути не разъезжались.
+ */
+export function buildInitialMaterial(
+  chatId: number,
+  settings: MemorySettings,
+  seedUserMessage = ''
+): { window: ChatMessageRow[]; material: MaterialBundle; allEntities: MemoryEntity[] } {
+  const window = readWindowChronological(chatId, Math.max(2, settings.window_pairs * 2));
+  const windowText = [...window.map((row) => row.content), seedUserMessage].join('\n');
+
+  const allEntities = memoryEntities.list(chatId, { status: 'active', limit: 2000 });
+  // Имена концов связей берём из уже загруженного списка, а не по одному
+  // SELECT на ссылку (иначе ~60 карточек × 12 связей = сотни запросов на ход).
+  // Резервный поId - для концов, ушедших в merged вне активного списка.
+  const nameById = new Map<number, string>(allEntities.map((entity) => [entity.id, entity.name]));
+  const nameOf = (id: number): string => nameById.get(id) ?? memoryEntities.byId(id)?.name ?? '?';
+  const mentioned = mentionsEntities(windowText, allEntities);
+  const hero = allEntities.find((entity) => entity.kind === 'hero');
+  const openThreads = allEntities.filter((entity) => entity.open_threads > 0);
+
+  const indexPool = deterministicOrder(
+    [...new Set([hero, ...mentioned, ...openThreads].filter(Boolean) as MemoryEntity[])]
+  ).slice(0, settings.index_active_limit);
+
+  const counters = renderCounters(memoryEntities.counts(chatId));
+  const index = renderIndex(indexPool);
+
+  const asOfMessageId = window.length ? window[window.length - 1].id : null;
+  const activatedCards: EntityCard[] = indexPool.map((entity) => cardFor(entity, asOfMessageId, nameOf));
+
+  const material: MaterialBundle = {
+    index,
+    counters,
+    activated: activatedCards,
+    readMessages: [],
+    timeline: [],
+    heroState: hero ? Object.entries(hero.state_projection ?? {}).map(([kind, text]) => ({ kind, text })) : [],
+    brief: '',
+    excerpts: [],
+  };
+
+  return { window, material, allEntities };
+}
+
 const tokenize = (text: string): string[] =>
   normalizeName(text)
     .split(/[^a-zа-я0-9]+/i)
@@ -209,41 +257,14 @@ export async function composeMemory(
   const startedAt = Date.now();
   const settings = options.settings ?? getMemorySettings(userId);
 
-  const window = readWindowChronological(chatId, Math.max(2, settings.window_pairs * 2));
-  const windowText = [...window.map((row) => row.content), userMessage].join('\n');
+  const { window, material, allEntities } = buildInitialMaterial(chatId, settings, userMessage);
+  const activatedCards = material.activated;
+  const hero = allEntities.find((entity) => entity.kind === 'hero');
 
-  const allEntities = memoryEntities.list(chatId, { status: 'active', limit: 2000 });
-  // Имена концов связей берём из уже загруженного списка, а не по одному
-  // SELECT на ссылку (иначе ~60 карточек × 12 связей = сотни запросов на ход).
-  // Резервный поId - для концов, ушедших в merged вне активного списка.
+  // Нужны карточкам, которые активируются уже в ходе итераций агента.
+  const asOfMessageId = window.length ? window[window.length - 1].id : null;
   const nameById = new Map<number, string>(allEntities.map((entity) => [entity.id, entity.name]));
   const nameOf = (id: number): string => nameById.get(id) ?? memoryEntities.byId(id)?.name ?? '?';
-  const mentioned = mentionsEntities(windowText, allEntities);
-  const hero = allEntities.find((entity) => entity.kind === 'hero');
-  const openThreads = allEntities.filter((entity) => entity.open_threads > 0);
-
-  const indexPool = deterministicOrder(
-    [...new Set([hero, ...mentioned, ...openThreads].filter(Boolean) as MemoryEntity[])]
-  ).slice(0, settings.index_active_limit);
-
-  const counters = renderCounters(memoryEntities.counts(chatId));
-  const index = renderIndex(indexPool);
-
-  const asOfMessageId = window.length ? window[window.length - 1].id : null;
-  const activatedCards: EntityCard[] = indexPool.map((entity) => cardFor(entity, asOfMessageId, nameOf));
-
-  const material: MaterialBundle = {
-    index,
-    counters,
-    activated: activatedCards,
-    readMessages: [],
-    timeline: [],
-    heroState: hero
-      ? Object.entries(hero.state_projection ?? {}).map(([kind, text]) => ({ kind, text }))
-      : [],
-    brief: '',
-    excerpts: [],
-  };
 
   const deliveredMessageIds = new Set<number>(window.map((row) => row.id));
   const allowedIds = new Set<number>(deliveredMessageIds);
@@ -267,9 +288,9 @@ export async function composeMemory(
     'user',
     [
       'ИНДЕКС СУЩНОСТЕЙ (имя · дескриптор):',
-      index,
+      material.index,
       '',
-      `СЧЁТЧИКИ: ${counters}`,
+      `СЧЁТЧИКИ: ${material.counters}`,
       '',
       'ОКНО:',
       window.length ? window.map((row) => renderMessage(row, 500)).join('\n') : '(переписки пока нет)',

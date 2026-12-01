@@ -34,11 +34,17 @@ function createTokenPump(chatId: number, source: 'seed' | 'extract' | 'backfill'
   };
   const timer = setInterval(flush, 200);
   if (typeof timer.unref === 'function') timer.unref();
+  // Размышление и ответ льются в одну ленту: пользователь видит, что модель
+  // «думает», а не только печатает итог. Порядок хронологичен - сначала thinking,
+  // потом content, ровно как их отдаёт модель.
+  const append = (token: string) => {
+    if (!token) return;
+    buffer += token;
+    if (buffer.length >= 120) flush();
+  };
   return {
-    onToken: (token: string) => {
-      buffer += token;
-      if (buffer.length >= 120) flush();
-    },
+    onToken: append,
+    onReasoning: append,
     done: () => {
       clearInterval(timer);
       flush();
@@ -152,7 +158,10 @@ class MemoryQueue {
         const pump = createTokenPump(job.chat_id, 'extract');
         let outcome;
         try {
-          outcome = await extractNextBatch(job.chat_id, job.user_id, { onToken: pump.onToken });
+          outcome = await extractNextBatch(job.chat_id, job.user_id, {
+            onToken: pump.onToken,
+            onReasoning: pump.onReasoning,
+          });
         } finally {
           pump.done();
         }
@@ -177,6 +186,8 @@ class MemoryQueue {
             maxBatches: payload.maxBatches ?? 500,
             budgetMs: payload.budgetMs ?? 30 * 60_000,
             shouldStop: () => llmService.isGenerating(job.chat_id),
+            onToken: pump.onToken,
+            onReasoning: pump.onReasoning,
             onProgress: (current) => {
               memoryJobs.setCheckpoint(job.id, { batches: current.batches, processedMessages: current.processedMessages });
               memoryEventsHub.emit(job.chat_id, 'job.progress', {
@@ -208,6 +219,7 @@ class MemoryQueue {
           draft = await buildSeed(job.chat_id, job.user_id, {
             callLlm: payload.callLlm ?? true,
             onToken: pump.onToken,
+            onReasoning: pump.onReasoning,
           });
         } finally {
           pump.done();

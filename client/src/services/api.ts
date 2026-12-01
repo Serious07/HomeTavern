@@ -126,6 +126,16 @@ export const memoryApi = {
   buildSeed: (chatId: number, callLlm = true) =>
     api.post(`/memory/seed/${chatId}`, { callLlm }),
   seedPreview: (chatId: number) => api.get(`/memory/seed/${chatId}/preview`),
+  promptPreview: (chatId: number) =>
+    api.get<{
+      seedStatus: string;
+      systemPrompt: string;
+      memoryBlock: string;
+      tokens: { seed: number; memory: number; window: number };
+      budget: number;
+      trimmed: string[];
+      contextLimit: number;
+    }>(`/memory/prompt/${chatId}`),
   lockSeed: (chatId: number) => api.post(`/memory/seed/${chatId}/lock`, {}),
   updateSeed: (chatId: number, promptText: string) =>
     api.put(`/memory/seed/${chatId}`, { promptText }),
@@ -150,6 +160,17 @@ export const memoryApi = {
   resumeJobs: (chatId: number, runAfterMs = 0) =>
     api.post(`/memory/jobs/resume/${chatId}`, { runAfterMs }),
   latestPlan: (chatId: number) => api.get(`/memory/plan/${chatId}/latest`),
+  // Настройки режима (§17): GET отдаёт все ключи с текущим и дефолтным значением.
+  settings: () =>
+    api.get<{
+      settings: Array<{ key: string; value: string | number | boolean; default: string | number | boolean }>;
+      queue: { running: number; intervalMs: number; enabled: boolean; lastTickAt: string | null; lastError: string | null };
+    }>('/memory/settings'),
+  setSetting: (key: string, value: string | number | boolean) =>
+    api.put<{ settings: Array<{ key: string; value: string | number | boolean; default: string | number | boolean }> }>(
+      '/memory/settings',
+      { key, value }
+    ),
   // SSE-лента процессов (§15.2): адрес для new EventSource (токен в query).
   streamUrl: (chatId: number) => {
     const token = localStorage.getItem(STORAGE_KEYS.TOKEN);

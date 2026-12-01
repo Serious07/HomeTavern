@@ -535,30 +535,36 @@ const StreamingResponse: React.FC<StreamingResponseProps> = ({
         </div>
       )}
 
-      {/* Reasoning content */}
+      {/* Reasoning content: компактная «бегущая строка» мысли вместо громоздкого
+          дропдауна (§14). По умолчанию видно хвост latest-мысли в одну строку;
+          шеврон разворачивает полный текст со скроллом. Мобильно-дружелюбно. */}
       {reasoningContent && hasReasoningContentRef.current && (
         <div className="mb-3 pb-3 border-b border-gray-600">
           <button
             onClick={onToggleThinking || (() => setInternalShowThinking(!actualShowThinking))}
-            className="flex items-center gap-2 text-sm text-gray-400 hover:text-gray-300 transition"
+            className="flex items-center gap-2 w-full text-left text-gray-500 hover:text-gray-300 transition"
           >
+            <span className="inline-block w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse shrink-0" />
+            <span className="text-xs shrink-0">думает</span>
+            {!actualShowThinking && (
+              <span className="flex-1 min-w-0 truncate text-xs italic text-gray-500">
+                {(() => {
+                  const tailSrc = reasoningContent.length > 240 ? reasoningContent.slice(-240) : reasoningContent;
+                  return tailSrc.replace(/\s+/g, ' ').trim().slice(-160);
+                })()}
+              </span>
+            )}
             <svg
-              className={`w-4 h-4 transition-transform ${actualShowThinking ? 'rotate-180' : ''}`}
+              className={`w-4 h-4 shrink-0 transition-transform ${actualShowThinking ? 'rotate-180' : ''}`}
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
             >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M19 9l-7 7-7-7"
-              />
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
             </svg>
-            {actualShowThinking ? 'Скрыть мышление' : 'Показать мышление'}
           </button>
           {actualShowThinking && (
-            <div className="mt-2 p-3 bg-gray-800/50 rounded-lg text-sm text-gray-400 whitespace-pre-wrap">
+            <div className="mt-2 p-3 bg-gray-800/50 rounded-lg text-sm text-gray-400 whitespace-pre-wrap max-h-64 overflow-y-auto">
               {reasoningContent}
             </div>
           )}
