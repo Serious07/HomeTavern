@@ -188,6 +188,21 @@ try {
     db.exec("ALTER TABLE chats ADD COLUMN context_last_synced TEXT;");
     console.log('[Database] Added column: context_last_synced');
   }
+  // Статистика режима «Память»: фактический вход последнего запроса к LLM
+  // (prompt_tokens из usage) и оценка всей переписки в токенах - по ней UI
+  // показывает реальную экономию режима. Обычный режим эти колонки не читает.
+  if (!chatsColumnNames.includes('context_tokens_sent')) {
+    db.exec("ALTER TABLE chats ADD COLUMN context_tokens_sent INTEGER;");
+    console.log('[Database] Added column: context_tokens_sent');
+  }
+  if (!chatsColumnNames.includes('context_tokens_full')) {
+    db.exec("ALTER TABLE chats ADD COLUMN context_tokens_full INTEGER;");
+    console.log('[Database] Added column: context_tokens_full');
+  }
+  if (!chatsColumnNames.includes('context_tokens_full_asof')) {
+    db.exec("ALTER TABLE chats ADD COLUMN context_tokens_full_asof INTEGER;");
+    console.log('[Database] Added column: context_tokens_full_asof');
+  }
 
   // Миграция: context_length в llm_connections.
   // Держим её именно здесь, а не только в initLlmConnectionsTable: тот вызывается

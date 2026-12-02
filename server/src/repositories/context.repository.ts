@@ -96,10 +96,44 @@ export class ContextRepository {
   }
 
   /**
+   * Статистика режима «Память»: фактический вход последнего запроса и кэш
+   * оценки всей переписки (asof - id последнего сообщения на момент оценки,
+   * по нему кэш инвалидируется без пересчёта на каждый опрос).
+   */
+  getMemoryStats(chatId: number): { sent: number | null; full: number | null; fullAsOf: number | null } | null {
+    const row = db
+      .prepare('SELECT context_tokens_sent AS sent, context_tokens_full AS full, context_tokens_full_asof AS fullAsOf FROM chats WHERE id = ?')
+      .get(chatId) as { sent: number | null; full: number | null; fullAsOf: number | null } | undefined;
+    return row ?? null;
+  }
+
+  /**
+   * Точный размер входа последнего запроса к LLM (usage.prompt_tokens).
+   * Пишется после каждой генерации, режимы не различаются: в обычном режиме
+   * колонка не читается и ни на что не влияет.
+   */
+  updateSentTokens(chatId: number, promptTokens: number): boolean {
+    const result = db.prepare('UPDATE chats SET context_tokens_sent = ? WHERE id = ?').run(promptTokens, chatId);
+    return result.changes > 0;
+  }
+
+  updateFullEstimate(chatId: number, tokens: number, asOfMessageId: number): boolean {
+    const result = db
+      .prepare('UPDATE chats SET context_tokens_full = ?, context_tokens_full_asof = ? WHERE id = ?')
+      .run(tokens, asOfMessageId, chatId);
+    return result.changes > 0;
+  }
+
+  /** id последнего сообщения чата - ключ инвалидации оценки всей переписки */
+  lastMessageId(chatId: number): number {
+    const row = db.prepare('SELECT MAX(id) AS id FROM messages WHERE chat_id = ?').get(chatId) as { id: number | null };
+    return row?.id ?? 0;
+  }
+
+  /**
    * Обновление токенов для всех чатов (пакетная синхронизация)
    */
-  bulkUpdateStats(updates: { chatId: number; tokens: number }[]): boolean {
-    if (updates.length === 0) return false;
+  bulkUpdateStats(updates: { chatId: number; tokens: number }[]): boolean {    if (updates.length === 0) return false;
 
     const now = new Date().toISOString();
     let successCount = 0;

@@ -2210,6 +2210,13 @@ export class LLMService {
          const totalTokens = lastUsage.total_tokens;
          console.log(`[LLMService] Saving token usage for chat ${chatId}: ${totalTokens} total tokens`);
          contextRepository.updateCachedStats(chatId, totalTokens, new Date().toISOString());
+         // Фактический вход запроса: по нему режим «Память» показывает полосу
+         // Occupation и реальную экономию против всей переписки. Отдельная
+         // колонка - обычный режим её не читает и не замечает записи.
+         const promptTokens = (lastUsage as any).prompt_tokens;
+         if (Number.isFinite(promptTokens) && promptTokens > 0) {
+           contextRepository.updateSentTokens(chatId, promptTokens);
+         }
        }
 
        // Логирование метрик генерации с учетом reasoning
@@ -2362,10 +2369,12 @@ export class LLMService {
         if (chunk.usage) options.onUsage?.(chunk.usage);
         const delta = chunk.choices?.[0]?.delta ?? {};
         if (delta.reasoning || delta.reasoning_content) {
+          options.onProgress?.();
           options.onReasoning?.(delta.reasoning || delta.reasoning_content);
         }
         const token = delta.content;
         if (!token) continue;
+        options.onProgress?.();
         if (!firstTokenSeen) {
           firstTokenSeen = true;
           options.onFirstToken?.();
@@ -2376,6 +2385,7 @@ export class LLMService {
     } else {
       content = response?.choices?.[0]?.message?.content || '';
       if (content) {
+        options.onProgress?.();
         options.onFirstToken?.();
         options.onToken?.(content);
       }
@@ -2396,6 +2406,12 @@ export interface AuxGenerationOptions {
   topP?: number;
   maxTokens?: number;
   signal?: AbortSignal;
+  /**
+   * Любой выданный токен (thinking или content). Служит доказательством жизни:
+   * по нему вспомогательные проходы снимают свой дедлайн - обрывать генерацию
+   * по таймеру посреди размышления нельзя (см. memory/deadline.ts).
+   */
+  onProgress?: () => void;
   /** Каждый content-токен: по нему лента процессов идёт в SSE. */
   onToken?: (token: string) => void;
   /** Момент первого content-токена: по нему мерят префилл. */
