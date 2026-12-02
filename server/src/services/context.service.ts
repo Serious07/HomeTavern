@@ -625,8 +625,12 @@ export class ContextService {
         tokensSent = est?.sent ?? null;
         tokensFullChat = est?.full ?? null;
 
-        if ((tokensUsed === null || tokensUsed === 0) && tokensSent && tokensSent > 0) {
+        // В памяти sent перекрывает всё: ни слоты, ни кэш полной истории.
+        // Иначе полоса показывает ~весь чат (слоты/кэш) и «экономию» в −1%,
+        // что выглядит как сломанная статистика.
+        if (tokensSent && tokensSent > 0) {
           tokensUsed = tokensSent;
+          isCached = false;
           console.log(`[ContextService] memory: using last request input: ${tokensUsed} tokens`);
         }
 

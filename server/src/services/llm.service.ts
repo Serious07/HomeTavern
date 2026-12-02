@@ -2207,17 +2207,27 @@ export class LLMService {
 
        // Сохраняем информацию о токенах в БД после завершения генерации
        if (lastUsage) {
-         const totalTokens = lastUsage.total_tokens;
-         console.log(`[LLMService] Saving token usage for chat ${chatId}: ${totalTokens} total tokens`);
-         contextRepository.updateCachedStats(chatId, totalTokens, new Date().toISOString());
-         // Фактический вход запроса: по нему режим «Память» показывает полосу
-         // Occupation и реальную экономию против всей переписки. Отдельная
-         // колонка - обычный режим её не читает и не замечает записи.
-         const promptTokens = (lastUsage as any).prompt_tokens;
-         if (Number.isFinite(promptTokens) && promptTokens > 0) {
-           contextRepository.updateSentTokens(chatId, promptTokens);
-         }
-       }
+          const totalTokens = lastUsage.total_tokens;
+          console.log(`[LLMService] Saving token usage for chat ${chatId}: ${totalTokens} total tokens`);
+          contextRepository.updateCachedStats(chatId, totalTokens, new Date().toISOString());
+        }
+
+        // Фактический вход запроса: по нему режим «Память» показывает полосу
+        // Occupation и реальную экономию против всей переписки. Отдельная
+        // колонка - обычный режим её не читает и не замечает записи.
+        // usage.prompt_tokens приходит не от каждого харнеса (llama.cpp в
+        // стриме часто молчит), поэтому для памяти считаем вход сами - по
+        // тем же сообщениям, которые реально ушли в модель.
+        if (memoryAssembly && memoryAssembly.messages.length) {
+          const usagePrompt = Number((lastUsage as any)?.prompt_tokens);
+          const sent = Number.isFinite(usagePrompt) && usagePrompt > 0
+            ? usagePrompt
+            : await this.estimateRequestTokens(messages);
+          if (sent > 0) {
+            contextRepository.updateSentTokens(chatId, sent);
+            console.log(`[LLMService] memory: request input for chat ${chatId}: ${sent} tokens (${Number.isFinite(usagePrompt) && usagePrompt > 0 ? 'usage' : 'self-estimate'})`);
+          }
+        }
 
        // Логирование метрик генерации с учетом reasoning
       const endTime = Date.now();
@@ -2302,6 +2312,34 @@ export class LLMService {
    *   «Память» (см. §11 плана). Без options поведение ровно прежнее - один
    *   user-сообщение, temperature 0.7, max_tokens из окружения, без стрима.
    */
+  /**
+   * Размер входа запроса для режима «Память», когда харнес не прислал
+   * usage.prompt_tokens. Сериализация та же, что у оценки всей переписки
+   * в ContextService (`Role: текст` через пустую строку), поэтому экономия
+   * на полосе - отношение сопоставимых величин, а не две разные метрологии.
+   */
+  private async estimateRequestTokens(messages: LLMMessage[]): Promise<number> {
+    const text = messages
+      .map((m) => `${m.role === 'system' ? 'System' : m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+      .join('\n\n');
+    if (!text) return 0;
+    const heuristic = Math.max(1, Math.round(text.length / 4));
+    try {
+      const response = await fetch(`${this.baseURL}/tokenize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: text }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) return heuristic;
+      const data = (await response.json()) as { tokens?: unknown[] };
+      const tokens = Array.isArray(data.tokens) ? data.tokens.length : 0;
+      return tokens > 0 ? tokens : heuristic;
+    } catch {
+      return heuristic;
+    }
+  }
+
   async generateFromPrompt(prompt: string, options: AuxGenerationOptions = {}): Promise<string> {
     // Проверяем наличие клиента
     if (!this.client) {

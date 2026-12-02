@@ -87,8 +87,13 @@ export async function prepareMemoryTurn(
       onReasoning: pump.onReasoning,
       settings,
     });
+    // Дослив буфера обязан случиться ДО job.done: клиент включает «занято»
+    // на каждом токене, и токен, прилетевший после финала, вешает ленту
+    // навсегда - задача уже «закончена», снимать занятость нечем.
+    pump.done();
     memoryEventsHub.emit(chatId, 'job.done', { kind: 'compose' });
   } catch (error) {
+    pump.done();
     // Отмена пользователем/закрытием вкладки - не падение: лента должна
     // спокойно осесть, а не показывать «память: Request timeout».
     if (options.signal?.aborted) {

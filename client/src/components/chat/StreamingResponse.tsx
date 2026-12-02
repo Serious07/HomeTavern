@@ -746,10 +746,10 @@ const StreamingResponse: React.FC<StreamingResponseProps> = ({
         <div className="mt-4 flex justify-start gap-2">
           <button
             onClick={handleStop}
-            className="px-4 py-2 bg-red-600 hover:bg-red-700 rounded-lg text-sm text-white transition flex items-center gap-2"
+            className="px-4 py-2 bg-red-600 hover:bg-red-500 active:bg-red-700 rounded-none text-sm font-semibold text-white transition flex items-center gap-2 ring-1 ring-red-400/60"
           >
             <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
-              <rect x="6" y="6" width="12" height="12" rx="2" />
+              <rect x="6" y="6" width="12" height="12" />
             </svg>
             Прервать генерацию
           </button>
