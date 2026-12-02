@@ -1,6 +1,7 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../contexts/AuthContext';
+import { useTheme, ThemeName } from '../contexts/ThemeContext';
 import { api, quickRepliesApi, llmConnectionsApi, memoryApi } from '../services/api';
 import AppHeader from '../components/common/AppHeader';
 import { getVisibleMessageLimit, setVisibleMessageLimit } from '../components/chat/MessageList';
@@ -80,6 +81,7 @@ export const DEFAULT_COMPRESSION_INSTRUCTIONS = `Ты — опытный ред�
 const SettingsPage: React.FC = () => {
   const navigate = useNavigate();
   const { user, logout } = useAuthContext();
+  const { theme, setTheme } = useTheme();
   
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   
@@ -529,6 +531,63 @@ const SettingsPage: React.FC = () => {
                   </p>
                 </div>
               </div>
+            </div>
+          </div>
+
+          {/* Design / theme picker */}
+          <div className="bg-gray-800/50 rounded-2xl border border-gray-700 p-6">
+            <h2 className="text-xl font-bold text-white mb-2">Оформление</h2>
+            <p className="text-sm text-gray-400 mb-5">
+              Внешний вид интерфейса. Расположение элементов не меняется — различаются
+              только цвета, акцент и форма углов. Выбор сохраняется в этом браузере.
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup" aria-label="Тема интерфейса">
+              {([
+                {
+                  id: 'classic' as ThemeName,
+                  name: 'Classic',
+                  desc: 'Нейтральный серый, мягкие скруглённые углы.',
+                  swatch: { bg: '#111827', panel: '#1f2937', accent: '#3b82f6', radius: '10px' },
+                },
+                {
+                  id: 'modern' as ThemeName,
+                  name: 'Modern',
+                  desc: 'Графит, акцент индиго, острые углы.',
+                  swatch: { bg: '#0a0d14', panel: '#12161e', accent: '#5a56e8', radius: '2px' },
+                },
+              ]).map((opt) => {
+                const active = theme === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => setTheme(opt.id)}
+                    className={`text-left p-4 rounded-lg border transition ${
+                      active
+                        ? 'border-blue-500 bg-gray-700/60 ring-1 ring-blue-500'
+                        : 'border-gray-700 bg-gray-700/30 hover:bg-gray-700/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-3">
+                      <span className="font-semibold text-white">{opt.name}</span>
+                      {active && <span className="text-xs text-blue-400">активно</span>}
+                    </div>
+                    {/* Мини-превью темы (инлайн-стили: показывают облик независимо от текущей темы) */}
+                    <div
+                      className="h-16 w-full flex items-center gap-2 p-2 border"
+                      style={{ backgroundColor: opt.swatch.bg, borderColor: opt.swatch.panel, borderRadius: opt.swatch.radius }}
+                    >
+                      <span style={{ backgroundColor: opt.swatch.accent, borderRadius: opt.swatch.radius, height: '100%', width: '38%' }} />
+                      <span style={{ backgroundColor: opt.swatch.panel, borderRadius: opt.swatch.radius, height: '100%', width: '26%' }} />
+                      <span style={{ backgroundColor: opt.swatch.panel, borderRadius: '9999px', height: '10px', width: '10px' }} />
+                    </div>
+                    <p className="text-xs text-gray-400 mt-3">{opt.desc}</p>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
