@@ -281,7 +281,7 @@ export interface StreamChunk {
    * 'stream_restart' - клиенту надо стереть уже показанный текст новой попытки;
    * 'repetition_warning' - повтор остался и после ретрая, генерация остановлена.
    */
-  type: 'reasoning_token' | 'content_token' | 'repetition_detected' | 'stream_restart' | 'repetition_warning';
+  type: 'reasoning_token' | 'content_token' | 'repetition_detected' | 'stream_restart' | 'repetition_warning' | 'prefill';
   token: string;
   /** Служебная информация для событий повтора */
   meta?: Record<string, any>;
@@ -1978,6 +1978,10 @@ export class LLMService {
             },
             `generateStream chat${chatId}`
           );
+
+          // Запрос отправлен, токенов ещё нет - это префилл. UI показывает
+          // «Идёт префилл…» ровно до первого reasoning/content токена.
+          yield { type: 'prefill', token: '' };
 
           // Накопленный content этой попытки - по нему определяем повтор
           let streamedContent = '';

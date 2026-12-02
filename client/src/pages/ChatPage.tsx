@@ -1730,7 +1730,9 @@ const ChatPage: React.FC = () => {
                 <span className="w-2 h-2 rounded-full bg-emerald-500" />
               )}
               <span className="text-sm text-emerald-300">
-                {memoryWorker.error ?? (memoryWorker.busy ? (memoryWorker.phase ?? 'память обновляется…') : 'память обновлена')}
+                {memoryWorker.error ?? (memoryWorker.busy
+                  ? (memoryWorker.prefilling ? 'Идёт префилл…' : (memoryWorker.phase ?? 'память обновляется…'))
+                  : 'память обновлена')}
               </span>
             </div>
             {(memoryWorker.busy || memoryWorker.tail) && memoryWorker.tail && (

@@ -39,6 +39,8 @@ export interface UseMemoryWorkerReturn {
   tail: string;
   /** Нельзя отправлять сообщение: память занята или сид не зафиксирован. */
   blockSend: boolean;
+  /** Задача запущена, но эндпоинт ещё не отдал ни одного токена (префилл). */
+  prefilling: boolean;
   error: string | null;
   refresh: () => Promise<void>;
 }
@@ -49,6 +51,7 @@ export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMem
   const [phase, setPhase] = useState<string | null>(null);
   const [tail, setTail] = useState('');
   const [liveBusy, setLiveBusy] = useState(false);
+  const [prefilling, setPrefilling] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /**
    * Текст упавшей фоновой задачи. Отдельно от `error`: опрос состояния чистит
@@ -91,6 +94,7 @@ export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMem
     setTail('');
     setPhase(null);
     setLiveBusy(false);
+    setPrefilling(false);
     setJobError(null);
 
     // Последняя запущенная задача: по неё подписываем подпись прогресса (у
@@ -112,12 +116,15 @@ export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMem
         tailRef.current = (tailRef.current + (payload?.text ?? '')).slice(-TAIL_LIMIT);
         setTail(tailRef.current);
         setLiveBusy(true);
+        setPrefilling(false);
       } else if (type === 'job.started') {
         tailRef.current = '';
         setTail('');
         kind = payload?.kind ?? null;
         setPhase(KIND_LABEL[kind ?? ''] ?? kind ?? 'работает');
         setLiveBusy(true);
+        // От старта до первого токена эндпоинт «греет» контекст - это префилл.
+        setPrefilling(true);
         setJobError(null);
       } else if (type === 'phase') {
         setPhase(payload?.detail ?? payload?.phase ?? 'работает');
@@ -130,14 +137,17 @@ export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMem
         // Текст падения обязан дойти до пользователя: без него длинная задача
         // «молча» возвращается в очередь, и выглядит это как зависание памяти.
         setLiveBusy(false);
+        setPrefilling(false);
         setJobError(payload?.error ? `память: ${payload.error}` : 'память: задача упала');
         void refresh();
       } else if (type === 'job.done') {
         setLiveBusy(false);
+        setPrefilling(false);
         setJobError(null);
         void refresh();
       } else if (type === 'job.paused') {
         setLiveBusy(false);
+        setPrefilling(false);
         void refresh();
       } else if (type === 'seed.updated' || type === 'seed.locked' || type === 'memory.updated') {
         void refresh();
@@ -177,5 +187,5 @@ export function useMemoryWorker(chatId: number | null, enabled: boolean): UseMem
     }
   }, [busy]);
 
-  return { enabled, state, loaded, busy, ready, phase, tail, blockSend, error: jobError ?? error, refresh };
+  return { enabled, state, loaded, busy, ready, phase, tail, blockSend, prefilling, error: jobError ?? error, refresh };
 }

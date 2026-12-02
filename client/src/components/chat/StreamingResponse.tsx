@@ -44,6 +44,12 @@ const StreamingResponse: React.FC<StreamingResponseProps> = ({
   const [content, setContent] = useState('');
   const [reasoningContent, setReasoningContent] = useState('');
   /**
+   * «Идёт префилл…»: сервер присылает событие prefill сразу после отправки
+   * запроса; первый же токен снимает флаг. Пока эндпоинт молчит, честно
+   * показывать не «Печатает...», а прогрев контекста.
+   */
+  const [prefilling, setPrefilling] = useState(false);
+  /**
    * Предупреждение о дословном повторе: сервер прерывает такую генерацию и
    * один раз перезапускает её. Пользователь должен видеть, что происходит,
    * иначе «исчезнувший» текст выглядит как баг клиента.
@@ -206,6 +212,20 @@ const StreamingResponse: React.FC<StreamingResponseProps> = ({
         // Ignore parse errors
       }
     });
+
+    // Запрос ушёл на эндпоинт, токенов ещё нет - до первого токена показываем
+    // «Идёт префилл…» вместо «Печатает...».
+    eventSource.addEventListener('prefill', () => {
+      setPrefilling(true);
+    });
+
+    const endPrefill = () => {
+      setPrefilling(false);
+      // Первый токен - память уже не «готовится»: фаза сборки больше не нужна.
+      setMemoryPhase(null);
+    };
+    eventSource.addEventListener('reasoning_token', endPrefill);
+    eventSource.addEventListener('content_token', endPrefill);
 
     eventSource.addEventListener('message_id', (event: MessageEvent) => {
       try {
@@ -542,7 +562,9 @@ const StreamingResponse: React.FC<StreamingResponseProps> = ({
               <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce delay-200"></span>
             </div>
           <span className={`text-sm ${!content && memoryPhase ? 'text-emerald-400' : 'text-gray-400'}`}>
-            {!content && memoryPhase ? memoryPhase : 'Печатает...'}
+            {prefilling && !content
+              ? 'Идёт префилл…'
+              : (!content && memoryPhase ? memoryPhase : 'Печатает...')}
           </span>
         </div>
       )}

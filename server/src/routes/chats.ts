@@ -402,6 +402,9 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
           sendSSEEvent(res, 'content_token', { token: chunk.token });
           fullContent += chunk.token;
           contentTokenCount++;
+        } else if (chunk.type === 'prefill') {
+          // Префилл: запрос принят эндпоинтом, токенов ещё нет
+          sendSSEEvent(res, 'prefill', {});
         } else if (chunk.type === 'repetition_detected') {
           // Сервер оборвал генерацию: она повторяет предыдущий ход ассистента
           sendSSEEvent(res, 'repetition_detected', chunk.meta ?? {});
@@ -901,6 +904,8 @@ router.post('/generate', async (req: AuthenticatedRequest, res: Response) => {
           sendSSEEvent(res, 'content_token', { token: chunk.token });
           fullContent += chunk.token;
           genContentTokenCount++;
+        } else if (chunk.type === 'prefill') {
+          sendSSEEvent(res, 'prefill', {});
         } else if (chunk.type === 'repetition_detected') {
           sendSSEEvent(res, 'repetition_detected', chunk.meta ?? {});
         } else if (chunk.type === 'stream_restart') {
