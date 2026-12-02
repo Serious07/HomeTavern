@@ -15,6 +15,33 @@ A full-stack web app for role-playing and open-ended dialogue with LLMs, using S
 - **Context stats** — live token usage and context-window tracking per chat.
 - **System-prompt editor** — author and reuse named system prompts across characters and chats.
 - **Multiple LLM connections** — register and switch between local and cloud endpoints at runtime.
+- **Memory mode** *(per-chat)* — the transcript becomes a database instead of a prompt: a distilled world seed plus a lorebook of entities and facts, and a per-turn composer that assembles only the relevant slice into each reply. The chat stays the source of truth; memory is a rebuildable cache. See [Memory mode](#memory-mode).
+
+## Memory mode
+
+By default a chat ships its **entire history** to the model on every turn. **Memory mode** is an alternative, per-chat context strategy: the conversation is treated as a *database*, and each reply is built from a compact, relevant slice of that chat's own memory rather than the whole transcript. Pick it when a roleplay outgrows the context window.
+
+**How a turn works**
+
+- **World seed** — a one-time, byte-stable system prompt distilled from the character card, hero card, and your system prompt. Narrative rules, tone, and the hero's core identity are kept verbatim; descriptive prose moves into the lorebook. The seed is the only part shared by every request, so it anchors the KV-cache.
+- **Chat lorebook** — entities (hero, NPCs, locations, events, items, factions), an append-only fact timeline, and typed links between entities. Every fact carries `source_message_ids`, so memory is always rebuildable from the chat — the chat is truth, memory is a cache.
+- **Composer** — a per-turn agent that reads the entity index plus the recent window and decides *what* to pull (entity names, message ids it was actually shown, timeline requests). The server does the real prompt assembly from those references, within a token budget.
+- **Background extraction** — after each reply an async job folds the new exchange back into the lorebook. It never blocks the next turn: it shares the single model slot through a queue and is preempted by an incoming user message.
+
+The assembled prompt has a fixed shape: `[seed]` → `[memory block]` (brief → chronology → selected entity cards → links → whole messages) → the last few exchanges.
+
+**In the UI**
+
+- Choose **обычный / память** (normal / memory) for new chats on the Characters page. A memory chat immediately starts forming its seed and first memories in the background, and sending stays locked until it's ready.
+- The chat header and the chat list mark memory chats with a brain icon. The context bar shows the **actual** request input against what the whole transcript would cost, and reports the tokens saved.
+- While a memory job runs, a band above the input shows the live phase and a tail of the model's output; until the endpoint returns its first token it honestly reads **"Идёт префилл…"** instead of faking progress.
+- The **Память** panel (brain button in the chat header) shows counters, the entity list and each entity's chronology, the exact system prompt sent to the model, the last turn's memory-vs-window token split, duplicate/rename suggestions to confirm or dismiss, and lets you reseed the world, lock the seed, or read more history into memory.
+
+All memory is scoped to a single chat — every chat has its own seed, lorebook, and fact timeline, and nothing is merged across chats.
+
+Tuning lives under **Settings → Память** (window size, memory budget ratio, agent loop limits, per-role reasoning budgets and timeouts), stored as `memory_*` keys. A **Reasoning** switch mirrors the translation/compression toggle: turning it off makes memory passes faster at slightly lower extraction quality.
+
+> Memory mode requires **Node 20** (see [Prerequisites](#prerequisites)). Its model-free test contour runs on Node's built-in runner against a throwaway database: `cd server && ./scripts/test.sh`. Set `MEMORY_ENABLED=0` in `server/.env` to disable the feature entirely — app behavior reverts to pre-feature.
 
 ## Tech stack
 
@@ -37,6 +64,7 @@ HomeTavern V5/
 │     ├─ config/database.ts    # schema bootstrap (tables created on start)
 │     ├─ routes/               # /api/* route modules
 │     ├─ services/             # business logic (auth, chat, llm, compression, …)
+│     ├─ memory/               # «Память» mode: seed, lorebook, composer, queue
 │     ├─ repositories/         # data access layer
 │     └─ migrations/           # one-off schema migrations
 ├─ llm-client/nodejs/          # local lib — OpenAI-compatible LLM client
@@ -52,7 +80,7 @@ The `server` package depends on the two local libraries via `file:` references (
 
 ## Prerequisites
 
-- **Node.js 18+** (and `npm`).
+- **Node.js 20** (and `npm`) — pinned via [`.nvmrc`](.nvmrc) / [`.node-version`](.node-version). `better-sqlite3` is built for Node 20 (`NODE_MODULE_VERSION 115`); the Memory-mode test contour also requires Node 20.
 - A running **llama.cpp server** (or any OpenAI-compatible API) — see [`llama-cpp-setup.md`](llama-cpp-setup.md).
 - *(Optional)* A translation backend, e.g. [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate), if you want live RU ⇄ EN translation.
 
@@ -128,6 +156,9 @@ All server configuration lives in [`server/.env`](server/.env) (template: [`serv
 | `TRANSLATION_PROVIDER` | `libretranslate` | `libretranslate`, `google`, `yandex`, or `llm` |
 | `TRANSLATION_API_KEY` | *(empty)* | Key for hosted translation providers |
 | `REQUEST_TIMEOUT` | `3600000` | Request timeout (ms) — large history/compression ops |
+| `LLM_REQUEST_TIMEOUT_MS` | `3600000` | Ceiling of one HTTP call to the LLM endpoint (ms); must exceed Memory-mode passes (min `600000`) |
+| `MEMORY_ENABLED` | `true` | Master switch for Memory mode; `0`/`false` reverts the app to pre-feature behavior |
+| `MEMORY_MAX_JOBS` | `1` | Concurrent background memory jobs (single GPU/model: keep at 1, max 2) |
 | `ENABLE_PROMPT_DEBUG` | `false` | Prompt-hash debugging for KV-cache issues |
 
 ## Ports
@@ -142,7 +173,7 @@ The front end calls the API at `/api/*`, which Vite proxies to `:4000` (see [`cl
 
 ## API surface
 
-Top-level route groups (mounted under `/api` in [`server/src/index.ts`](server/src/index.ts)): `auth`, `admin`, `characters`, `chats`, `messages`, `hero`, `context`, `compression`, `translate`, `system-prompts`, `settings`, and `llm-connections`. The full endpoint reference is in [`plans/architecture.md`](plans/architecture.md).
+Top-level route groups (mounted under `/api` in [`server/src/index.ts`](server/src/index.ts)): `auth`, `admin`, `characters`, `chats`, `messages`, `hero`, `context`, `compression`, `translate`, `system-prompts`, `settings`, `llm-connections`, and `memory` (Memory-mode state, seed, entities, timeline, search, backfill, and settings). The full endpoint reference is in [`plans/architecture.md`](plans/architecture.md).
 
 ## Architecture
 
@@ -180,6 +211,7 @@ npm run migrate:system-prompts
 - [`llm-client/README.md`](llm-client/README.md) — LLM client library
 - [`translation-library/README.md`](translation-library/README.md) — translation library
 - [`plans/architecture.md`](plans/architecture.md) — full data model & API reference
+- [`plans/memory-mode.md`](plans/memory-mode.md) — design and rationale for Memory mode
 
 ## Author
 
