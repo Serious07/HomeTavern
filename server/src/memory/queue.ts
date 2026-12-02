@@ -24,7 +24,7 @@ import { memoryEnabled, maxConcurrentJobs, getMemorySettings } from './settings'
  * сливаем по порогу длины или по таймеру; по завершении - обязательный дослив.
  * UI рисует по этому хвост «бегущую строку», чтобы было видно: LLM работает.
  */
-function createTokenPump(chatId: number, source: 'seed' | 'extract' | 'backfill') {
+export function createTokenPump(chatId: number, source: 'seed' | 'extract' | 'backfill' | 'compose') {
   let buffer = '';
   const flush = () => {
     if (!buffer) return;

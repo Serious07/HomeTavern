@@ -12,6 +12,7 @@ import { llmService, MemoryStreamAssembly, isDialogTaggingEnabled } from '../ser
 import { assemblePrompt, AssembledPrompt } from './assembly';
 import { ComposerResult, buildInitialMaterial, composeMemory } from './composer';
 import { memoryEventsHub } from './events';
+import { createTokenPump } from './queue';
 import { memoryChat, memoryJobs, memoryPlans, memorySeeds } from './repository';
 import { getMemorySettings, MemorySettings } from './settings';
 
@@ -70,12 +71,38 @@ export async function prepareMemoryTurn(
   const settings = getMemorySettings(userId);
   const contextLimit = await resolveContextLimit(chatId, userId, settings);
 
+  // Цикл агента виден в ленте так же, как фоновые задачи: тот же набор событий
+  // (job.started → token → job.done) уходит в SSE-хаб воркера, и клиентский хук
+  // показывает живой хвост модели и фазу над полем ввода. Без этого итерации
+  // композера выглядят как тишина: фаза есть, текста нет.
   options.onPhase?.('память', 'индекс и цикл подбора');
-  const composed = await composeMemory(chatId, userId, userMessage, {
-    signal: options.signal,
-    onPhase: options.onPhase,
-    settings,
-  });
+  const pump = createTokenPump(chatId, 'compose');
+  memoryEventsHub.emit(chatId, 'job.started', { kind: 'compose' });
+  let composed: ComposerResult;
+  try {
+    composed = await composeMemory(chatId, userId, userMessage, {
+      signal: options.signal,
+      onPhase: options.onPhase,
+      onToken: pump.onToken,
+      onReasoning: pump.onReasoning,
+      settings,
+    });
+    memoryEventsHub.emit(chatId, 'job.done', { kind: 'compose' });
+  } catch (error) {
+    // Отмена пользователем/закрытием вкладки - не падение: лента должна
+    // спокойно осесть, а не показывать «память: Request timeout».
+    if (options.signal?.aborted) {
+      memoryEventsHub.emit(chatId, 'job.done', { kind: 'compose', cancelled: true });
+    } else {
+      memoryEventsHub.emit(chatId, 'job.failed', {
+        kind: 'compose',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    throw error;
+  } finally {
+    pump.done();
+  }
 
   options.onPhase?.('сборка', 'блок [ПАМЯТЬ] и окно');
   const assembled = assemblePrompt({

@@ -252,6 +252,8 @@ export async function composeMemory(
     signal?: AbortSignal;
     onPhase?: (phase: string, detail?: string) => void;
     onToken?: (token: string) => void;
+    /** Токены размышления: лента показывает «думает», а не только печать итога. */
+    onReasoning?: (token: string) => void;
     settings?: MemorySettings;
   } = {}
 ): Promise<ComposerResult> {
@@ -334,7 +336,12 @@ export async function composeMemory(
           reasoningBudgetTokens: settings.reasoning_budget_composer,
           reasoning: settings.reasoning,
           signal: deadline.signal,
+          // Дедлайн сторожит только префилл: первый же выданный токен (любой -
+          // thinking или content) снимает таймер. Обрывать мышление посреди
+          // генерации нельзя (решение человека 2026-12-02).
+          onProgress: deadline.progress,
           onToken: options.onToken,
+          onReasoning: options.onReasoning,
           onUsage: (raw: any) => {
             meta.usageTotals.promptTokens += raw?.prompt_tokens ?? 0;
             meta.usageTotals.completionTokens += raw?.completion_tokens ?? 0;

@@ -21,6 +21,7 @@ import { MemoryState } from '../types';
 const TAIL_LIMIT = 600;
 
 const KIND_LABEL: Record<string, string> = {
+  compose: 'ищу в памяти',
   reseed: 'формирую первые воспоминания',
   backfill: 'читаю историю в память',
   extract: 'извлекаю из последних реплик',

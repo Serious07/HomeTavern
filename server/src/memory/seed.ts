@@ -184,8 +184,9 @@ export async function buildSeed(
     ].join('\n');
 
     // Посев - самый долгий вспомогательный проход: на reasoning 8192 он идёт
-    // минутами. Без дедлайна задача в очереди могла висеть до транспортного
-    // потолка, с ним - падает с текстом, который пользователь видит в ленте.
+    // минутами. Дедлайн сторожит только префилл: первый выданный токен снимает
+    // таймер (обрывать генерацию посреди размышления нельзя), а эндпоинт,
+    // который так и не начал отвечать, падает с текстом, видимым в ленте.
     const deadline = withDeadline(settings.aux_timeout_ms, 'посев мира', options.signal);
     let answer: string;
     try {
@@ -201,6 +202,7 @@ export async function buildSeed(
         reasoningBudgetTokens: settings.reasoning_budget_merge,
         reasoning: settings.reasoning,
         signal: deadline.signal,
+        onProgress: deadline.progress,
         onToken: options.onToken,
         onReasoning: options.onReasoning,
         onUsage: (raw: any) => {

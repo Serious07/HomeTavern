@@ -17,6 +17,15 @@ export interface Deadline {
   signal?: AbortSignal;
   /** Снять таймер и слушателя. Идемпотентен. */
   done: () => void;
+  /**
+   * Отметить, что модель начала выдавать токены: с этого момента дедлайн
+   * снимается. Решение человека 2026-12-02: обрывать генерацию по таймеру
+   * посреди размышления нельзя - оборванный на середине «мыслительный процесс»
+   * портит и ответ, и доверие к режиму; лучше ждать до конца (транспортный
+   * потолок bodyTimeout и кнопка отмены остаются). Дедлайн сторожит только
+   * префилл: генерация, которая так и не началась, - это зависший эндпоинт.
+   */
+  progress: () => void;
 }
 
 /**
@@ -32,12 +41,12 @@ export const ANSWER_MARGIN_TOKENS = 2000;
 
 export function withDeadline(timeoutMs: number | undefined, label: string, parent?: AbortSignal): Deadline {
   if (!timeoutMs || timeoutMs <= 0) {
-    return { signal: parent, done: () => undefined };
+    return { signal: parent, done: () => undefined, progress: () => undefined };
   }
 
   const controller = new AbortController();
   const timer = setTimeout(() => {
-    controller.abort(new Error(`${label} не уложился в ${Math.round(timeoutMs / 1000)} с - увеличь таймаут в настройках режима`));
+    controller.abort(new Error(`${label} не начал отдавать токены за ${Math.round(timeoutMs / 1000)} с - увеличь таймаут в настройках режима`));
   }, timeoutMs);
   if (typeof timer.unref === 'function') timer.unref();
 
@@ -50,6 +59,12 @@ export function withDeadline(timeoutMs: number | undefined, label: string, paren
   let closed = false;
   return {
     signal: controller.signal,
+    progress: () => {
+      // Первый токен: эндпоинт жив, он генерирует. Таймер-сторож префилла
+      // больше не нужен - дальше обрывать генерацию нечем.
+      if (closed) return;
+      clearTimeout(timer);
+    },
     done: () => {
       if (closed) return;
       closed = true;

@@ -169,8 +169,10 @@ export async function extractNextBatch(
 
   const usage = { promptTokens: null as number | null, completionTokens: null as number | null, reasoningTokens: null as number | null };
 
-  // Батч экстрактора на reasoning 8192 считается минутами; дедлайн снимает
-  // задачу с выполнения внятной причиной, а не вечным висением очереди.
+  // Батч экстрактора на reasoning 8192 считается минутами; дедлайн сторожит
+  // только префилл - первый выданный токен его снимает (обрывать генерацию
+  // посреди размышления нельзя), а зависший без ответа эндпоинт падает с
+  // внятной причиной, а не вечным висением очереди.
   const deadline = withDeadline(settings.aux_timeout_ms, 'батч извлечения', options.signal);
   let answer: string;
   try {
@@ -184,6 +186,7 @@ export async function extractNextBatch(
       reasoningBudgetTokens: settings.reasoning_budget_extractor,
       reasoning: settings.reasoning,
       signal: deadline.signal,
+      onProgress: deadline.progress,
       onToken: options.onToken,
       onReasoning: options.onReasoning,
       onUsage: (raw: any) => {
