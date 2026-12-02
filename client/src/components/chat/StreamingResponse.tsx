@@ -69,10 +69,22 @@ const StreamingResponse: React.FC<StreamingResponseProps> = ({
   useEffect(() => {
     errorRef.current = error;
   }, [error]);
+
+  // Бегущая строка размышления: прижим viewport к правому краю - новые токены
+  // появляются справа, и последний всегда виден (скрипт RTL не ломает: просто
+  // держим scrollLeft на конце строки).
+  useEffect(() => {
+    const el = thinkingTickerRef.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, [reasoningContent, actualShowThinking]);
   
   // Ref для скролла к стриминговому сообщению и к концу контента
   const streamingMessageRef = useRef<HTMLDivElement>(null);
   const contentEndRef = useRef<HTMLDivElement>(null);
+
+  // Viewport бегущей строки «думает»: скроллим вправо при каждом обновлении,
+  // чтобы последний сгенерированный токен оставался видимым.
+  const thinkingTickerRef = useRef<HTMLSpanElement>(null);
   
   // Ref для chatId (чтобы использовать в handleStop)
   const chatIdRef = useRef(chatId);
@@ -547,10 +559,21 @@ const StreamingResponse: React.FC<StreamingResponseProps> = ({
             <span className="inline-block w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse shrink-0" />
             <span className="text-xs shrink-0">думает</span>
             {!actualShowThinking && (
-              <span className="flex-1 min-w-0 truncate text-xs italic text-gray-500">
+              /*
+               * Бегущая строка: последние ~400 символов размышления в viewport
+               * без text-overflow: ellipsis. `truncate` прятал ПРАЙЦНЫЙ край под
+               * многоточие - то есть ровно последний сгенерированный токен,
+               * который и есть самое свежее. Здесь строка скроллится вправо на
+               * каждом обновлении: новый токен всегда виден, старые уходят за
+               * левый край.
+               */
+              <span
+                ref={thinkingTickerRef}
+                className="flex-1 min-w-0 overflow-hidden whitespace-nowrap text-xs italic text-gray-500"
+              >
                 {(() => {
-                  const tailSrc = reasoningContent.length > 240 ? reasoningContent.slice(-240) : reasoningContent;
-                  return tailSrc.replace(/\s+/g, ' ').trim().slice(-160);
+                  const tailSrc = reasoningContent.length > 400 ? reasoningContent.slice(-400) : reasoningContent;
+                  return tailSrc.replace(/\s+/g, ' ');
                 })()}
               </span>
             )}
