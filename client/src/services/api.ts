@@ -14,6 +14,12 @@ export interface ContextStats {
   limitSource?: 'connection' | 'llama.cpp' | 'tabbyapi' | 'observed' | 'unknown';
   /** Короткая сводка о происхождении лимита для подсказки */
   limitNote?: string;
+  /** Режим чата: в «Памяти» tokensUsed = фактический вход последнего запроса */
+  contextMode?: 'full' | 'memory';
+  /** Токены входа последнего запроса к LLM (prompt_tokens) */
+  tokensSent?: number | null;
+  /** Оценка всей переписки в токенах (сколько стоил бы обычный режим) */
+  tokensFullChat?: number | null;
 }
 
 // Create axios instance with default config

@@ -65,6 +65,12 @@ export interface ContextStats {
   lastSynced: string | null;  // Время последней синхронизации
   limitSource: ContextLimitSource; // Откуда взялся лимит
   limitNote: string;          // Короткая сводка для подсказки в UI
+  /** Режим чата: в 'memory' полоса показывает фактический вход, а не всю историю */
+  contextMode: 'full' | 'memory';
+  /** Токены входа последнего запроса (usage.prompt_tokens), null - не измерено */
+  tokensSent: number | null;
+  /** Оценка всей переписки в токенах - сколько стоил бы полный режим (memory) */
+  tokensFullChat: number | null;
 }
 
 /**
@@ -540,6 +546,15 @@ export class ContextService {
       const baseURL = this.getActiveLlmBaseUrl(userId);
       const isLocal = baseURL ? this.isLocalServer(baseURL) : false;
 
+      // Режим «Память»: полоса обязана показывать ФАКТИЧЕСКИЙ вход последнего
+      // запроса, а не оценку всей переписки - иначе она вечно рисует 59k при
+      // реально отправленных 12k и экономия режима невидима. Полная переписка
+      // остаётся вторым числом («сколько стоил бы обычный режим»).
+      const chatHeader = chatRepository.getChatById(chatId);
+      const memoryMode = (chatHeader as any)?.context_mode === 'memory';
+      let tokensSent: number | null = null;
+      let tokensFullChat: number | null = null;
+
       const resolvedLimit = await this.resolveContextLimit(userId);
       let maxContext = resolvedLimit.limit;
       let limitSource: ContextLimitSource = resolvedLimit.source;
@@ -556,7 +571,9 @@ export class ContextService {
         });
 
         if (slots && slots.length > 0) {
-          const promptText = this.buildPromptTextForChat(chatId, userId);
+          // В памяти полная токенизация промпта не имеет смысла: её формат -
+          // вся история, а в LLM уходит сид + [ПАМЯТЬ] + окно.
+          const promptText = memoryMode ? '' : this.buildPromptTextForChat(chatId, userId);
           const activeSlot = this.findActiveSlot(slots);
 
           if (activeSlot) {
@@ -584,14 +601,47 @@ export class ContextService {
         }
       }
 
-      // Если не получили токены из слотов, пробуем оценить через tokenize
-      if ((tokensUsed === null || tokensUsed === 0) && isLocal && baseURL) {
+      // Если не получили токены из слотов, пробуем оценить через tokenize.
+      // В памяти этот путь запрещён: buildPromptTextForChat собирает ВСЮ
+      // историю, а режим отправляет единицы тысяч токенов - полоса врала бы.
+      if ((tokensUsed === null || tokensUsed === 0) && isLocal && baseURL && !memoryMode) {
         const promptText = this.buildPromptTextForChat(chatId, userId);
         if (promptText) {
           const promptTokens = await this.tokenizeViaLlamaCpp(baseURL, promptText);
           if (promptTokens > 0) {
             tokensUsed = promptTokens;
             console.log(`[ContextService] Using standalone tokenize: ${tokensUsed} tokens`);
+          }
+        }
+      }
+
+      // Режим «Память»: tokensUsed = фактический вход последнего запроса
+      // (usage.prompt_tokens после генерации), tokensFullChat = оценка всей
+      // переписки. Пересчёт оценки - только когда в чате появилось новое
+      // сообщение (ключ - id последнего сообщения), токенизация 50k+ строки
+      // дорогая и на каждый опрос не годится.
+      if (memoryMode) {
+        const est = contextRepository.getMemoryStats(chatId);
+        tokensSent = est?.sent ?? null;
+        tokensFullChat = est?.full ?? null;
+
+        if ((tokensUsed === null || tokensUsed === 0) && tokensSent && tokensSent > 0) {
+          tokensUsed = tokensSent;
+          console.log(`[ContextService] memory: using last request input: ${tokensUsed} tokens`);
+        }
+
+        if (isLocal && baseURL) {
+          const asof = contextRepository.lastMessageId(chatId);
+          if (tokensFullChat === null || est?.fullAsOf !== asof) {
+            const promptText = this.buildPromptTextForChat(chatId, userId);
+            if (promptText) {
+              const tokens = await this.tokenizeViaLlamaCpp(baseURL, promptText);
+              if (tokens > 0) {
+                tokensFullChat = tokens;
+                contextRepository.updateFullEstimate(chatId, tokens, asof);
+                console.log(`[ContextService] memory: full-history estimate recomputed: ${tokens} tokens (asof ${asof})`);
+              }
+            }
           }
         }
       }
@@ -649,6 +699,9 @@ export class ContextService {
         slotId,
         limitSource,
         limitNote,
+        contextMode: memoryMode ? 'memory' : 'full',
+        tokensSent,
+        tokensFullChat,
         lastSynced: isCached ? contextRepository.getCachedStats(chatId)?.context_last_synced ?? null : new Date().toISOString(),
       };
     } catch (error) {
@@ -678,6 +731,9 @@ export class ContextService {
             slotId: null,
             limitSource,
             limitNote,
+            contextMode: 'full',
+            tokensSent: null,
+            tokensFullChat: null,
             lastSynced: cached.context_last_synced,
           };
         }
@@ -690,6 +746,9 @@ export class ContextService {
           slotId: null,
           limitSource,
           limitNote,
+          contextMode: 'full',
+          tokensSent: null,
+          tokensFullChat: null,
           lastSynced: null,
         };
       } catch (err) {
@@ -704,6 +763,9 @@ export class ContextService {
         slotId: null,
         limitSource: 'unknown',
         limitNote: 'не удалось определить лимит',
+        contextMode: 'full',
+        tokensSent: null,
+        tokensFullChat: null,
         lastSynced: null,
       };
     }

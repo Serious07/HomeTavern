@@ -69,6 +69,15 @@ export const ContextStatsDisplay: React.FC<ContextStatsDisplayProps> = ({
   const progressColor = getProgressColor(percentage);
   const displayPercentage = Math.min(percentage, 100).toFixed(2);
 
+  // Режим «Память»: полоса заполнена ФАКТИЧЕСКИМ входом запроса, а полупрозрачной
+  // полосой сверху показано, сколько заняла бы вся переписка в обычном режиме -
+  // разница и есть видимая экономия режима.
+  const isMemory = stats.contextMode === 'memory';
+  const fullChat = stats.tokensFullChat ?? null;
+  const fullPercentage = isMemory && fullChat && total > 0 ? Math.min(100, (fullChat / total) * 100) : 0;
+  const savedTokens = isMemory && fullChat && fullChat > used ? fullChat - used : 0;
+  const savedPercentage = savedTokens > 0 && fullChat ? Math.round((savedTokens / fullChat) * 100) : 0;
+
   const sourceLabel: Record<string, string> = {
     connection: 'лимит задан вручную в настройках подключения',
     'llama.cpp': 'получен с эндпоинта llama.cpp (/props)',
@@ -81,10 +90,18 @@ export const ContextStatsDisplay: React.FC<ContextStatsDisplayProps> = ({
 
   return (
     <div className={`context-stats-display w-full ${className}`}>
-      {/* Прогресс-бар */}
-      <div className="w-full h-3 bg-gray-700/50 rounded-full overflow-hidden mb-1">
+      {/* Прогресс-бар: плотная часть - реально отправлено, светлая - была бы
+          при всей истории (только режим «Память») */}
+      <div className="w-full h-3 bg-gray-700/50 rounded-full overflow-hidden mb-1 relative">
+        {isMemory && fullPercentage > parseFloat(displayPercentage) && (
+          <div
+            className="absolute top-0 h-full bg-sky-500/30 transition-all duration-500 ease-out"
+            style={{ left: `${displayPercentage}%`, width: `${fullPercentage - parseFloat(displayPercentage)}%` }}
+            title={`Вся переписка: ${formatNumber(fullChat ?? 0)} токенов. В обычном режиме столько ушло бы в контекст.`}
+          />
+        )}
         <div
-          className={`h-full ${progressColor} transition-all duration-500 ease-out`}
+          className={`relative h-full ${progressColor} transition-all duration-500 ease-out`}
           style={{ width: isUnknown ? '0%' : `${displayPercentage}%` }}
           title={`Использовано: ${formatNumber(used)} токенов. ${tooltip}`}
         />
@@ -99,10 +116,25 @@ export const ContextStatsDisplay: React.FC<ContextStatsDisplayProps> = ({
           </>
         ) : (
           <>
-            {formatNumber(used)} t / {isEstimated ? '~' : ''}{formatNumber(total)} t ({displayPercentage}%)
+            {isMemory && <span className="text-emerald-400">память:</span>} {formatNumber(used)} t / {isEstimated ? '~' : ''}{formatNumber(total)} t ({displayPercentage}%)
           </>
         )}
       </p>
+
+      {/* Режим «Память»: суммарный размер переписки и видимая экономия */}
+      {isMemory && fullChat !== null && (
+        <p className="text-gray-500 text-[10px] text-center leading-tight">
+          вся переписка ~{formatNumber(fullChat)} t
+          {savedTokens > 0 ? (
+            <>
+              {' · '}
+              <span className="text-sky-400">экономия {formatNumber(savedTokens)} t (−{savedPercentage}%)</span>
+            </>
+          ) : (
+            <> · экономии пока нет</>
+          )}
+        </p>
+      )}
     </div>
   );
 };
