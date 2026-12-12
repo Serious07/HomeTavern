@@ -16,6 +16,7 @@
 
 export interface MemorySchemaReport {
   addedChatColumns: string[];
+  addedTableColumns: string[];
   createdTables: string[];
   createdIndexes: string[];
 }
@@ -29,6 +30,19 @@ const CHAT_COLUMNS: ReadonlyArray<readonly [string, string]> = [
   ['memory_brief_version', 'INTEGER NOT NULL DEFAULT 0'],
   ['memory_brief_hash', 'TEXT'],
   ['memory_updated_at', 'DATETIME'],
+];
+
+/**
+ * Аддитивные колонки уже существующих таблиц памяти. `CREATE TABLE IF NOT
+ * EXISTS` не добавляет колонки в таблицу, созданную прежней версией схемы, -
+ * для них отдельный ALTER через PRAGMA table_info (тот же приём, что у chats).
+ * Формат: таблица, колонка, определение.
+ */
+const MEMORY_TABLE_COLUMNS: ReadonlyArray<readonly [string, string, string]> = [
+  // Причина паузы задачи: 'preempt' (пришёл пользователь) и NULL/отсутствие
+  // поднимаются автоматически в простое; 'unwatched' (чат без вкладок) -
+  // только при возврате наблюдателя; 'manual' - только явным resume.
+  ['memory_jobs', 'pause_reason', 'TEXT'],
 ];
 
 const TABLES: ReadonlyArray<readonly [string, string]> = [
@@ -184,6 +198,7 @@ const TABLES: ReadonlyArray<readonly [string, string]> = [
       attempts    INTEGER NOT NULL DEFAULT 0,
       checkpoint  TEXT,
       error       TEXT,
+      pause_reason TEXT,
       run_after   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
       updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -247,7 +262,7 @@ function existingNames(db: any, type: 'table' | 'index'): Set<string> {
 }
 
 export function applyMemorySchema(db: any): MemorySchemaReport {
-  const report: MemorySchemaReport = { addedChatColumns: [], createdTables: [], createdIndexes: [] };
+  const report: MemorySchemaReport = { addedChatColumns: [], addedTableColumns: [], createdTables: [], createdIndexes: [] };
 
   const chatsColumns = (db.prepare('PRAGMA table_info(chats)').all() as Array<{ name: string }>).map(
     (column) => column.name
@@ -265,6 +280,19 @@ export function applyMemorySchema(db: any): MemorySchemaReport {
     db.exec(`${ddl};`);
     if (!tablesBefore.has(name)) {
       report.createdTables.push(name);
+    }
+  }
+
+  // Аддитивные колонки таблиц - после создания таблиц. PRAGMA покрывает оба
+  // случая: новая таблица уже получила колонку в DDL (ALTER не нужен), для
+  // базы, созданной прежней схемой, колонка добавляется здесь.
+  for (const [table, name, definition] of MEMORY_TABLE_COLUMNS) {
+    const columns = (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
+      (column) => column.name
+    );
+    if (!columns.includes(name)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition};`);
+      report.addedTableColumns.push(`${table}.${name}`);
     }
   }
 

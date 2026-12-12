@@ -544,9 +544,15 @@ try {
 // процесса. Порядок важен: функция опирается на уже созданный таблицы chats.
 try {
   const report = applyMemorySchema(db);
-  if (report.addedChatColumns.length || report.createdTables.length || report.createdIndexes.length) {
+  if (
+    report.addedChatColumns.length ||
+    report.addedTableColumns.length ||
+    report.createdTables.length ||
+    report.createdIndexes.length
+  ) {
     console.log(
       `[Database] memory schema: +${report.addedChatColumns.length} колонок chats, ` +
+        `+${report.addedTableColumns.length} колонок memory-таблиц, ` +
         `+${report.createdTables.length} таблиц, +${report.createdIndexes.length} индексов`
     );
   } else {

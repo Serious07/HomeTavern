@@ -19,6 +19,15 @@ import { EntityKind, normalizeName } from './contracts';
 export type FactKind = 'state' | 'relation' | 'trait' | 'possession' | 'goal' | 'secret' | 'event_ref';
 export type JobKind = 'extract' | 'backfill' | 'brief' | 'reseed' | 'project' | 'compose';
 export type JobStatus = 'queued' | 'running' | 'done' | 'failed' | 'paused';
+/**
+ * Причина paused-задачи - от неё зависит, кто имеет право её поднять:
+ * - `preempt` (и NULL - строки до введения колонки): автоматический подъём
+ *   в простое, пока чат не генерит (queue.resumeIdle);
+ * - `unwatched`: чат остался без вкладок - подъём только при возврате
+ *   наблюдателя (SSE-подключение);
+ * - `manual`: явная пауза пользователя - только явный resume (кнопка/API).
+ */
+export type JobPauseReason = 'preempt' | 'unwatched' | 'manual';
 
 export interface MemoryEntity {
   id: number;
@@ -805,34 +814,69 @@ export class MemoryJobsRepository {
     db.prepare("UPDATE memory_jobs SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(error.slice(0, 500), jobId);
   }
 
-  /** Преэмепция (§12): фоновая задача уходит в paused с checkpoint и продолжается в простое. */
-  pause(chatId: number, checkpoint?: unknown): number {
+  /**
+   * Преэмепция (§12): фоновая задача уходит в paused с checkpoint. `reason`
+   * определяет, кто имеет право задачу поднять (см. JobPauseReason); по
+   * умолчанию - preempt, то есть автоматический подъём в простое.
+   */
+  pause(chatId: number, checkpoint?: unknown, reason: JobPauseReason = 'preempt'): number {
     const info = db
       .prepare(
         `UPDATE memory_jobs
          SET status = 'paused',
+             pause_reason = ?,
              checkpoint = COALESCE(?, checkpoint),
              updated_at = CURRENT_TIMESTAMP
          WHERE chat_id = ? AND status IN ('queued', 'running')`
       )
-      .run(checkpoint === undefined ? null : JSON.stringify(checkpoint), chatId);
+      .run(reason, checkpoint === undefined ? null : JSON.stringify(checkpoint), chatId);
     return info.changes;
   }
 
-  resume(chatId: number, runAfterMs = 0): number {
+  /**
+   * Возврат paused в queued. `reasons` ограничивает, какие причины паузы
+   * снимаются (NULL в колонке - легаси-строки, трактуется как 'preempt');
+   * без списка снимаются все. Checkpoint не стирается: продолжение идёт с
+   * курсора `memory_last_message_id`, а checkpoint - справочная точка.
+   */
+  resume(chatId: number, runAfterMs = 0, reasons?: JobPauseReason[]): number {
     const runAfter = runAfterMs
       ? new Date(Date.now() + runAfterMs).toISOString().replace('T', ' ').slice(0, 19)
       : null;
+    const filter = reasons?.length
+      ? `AND IFNULL(pause_reason, 'preempt') IN (${reasons.map(() => '?').join(', ')})`
+      : '';
     const info = db
       .prepare(
         `UPDATE memory_jobs
          SET status = 'queued',
+             pause_reason = NULL,
              run_after = COALESCE(?, CURRENT_TIMESTAMP),
              updated_at = CURRENT_TIMESTAMP
-         WHERE chat_id = ? AND status = 'paused'`
+         WHERE chat_id = ? AND status = 'paused' ${filter}`
       )
-      .run(runAfter, chatId);
+      .run(runAfter, chatId, ...(reasons ?? []));
     return info.changes;
+  }
+
+  /** Фактический статус задачи: queue сверяет его после execute, чтобы не
+   *  пометить done задачу, снятую в paused на середине выполнения. */
+  statusOf(jobId: number): JobStatus | null {
+    const row = db.prepare('SELECT status FROM memory_jobs WHERE id = ?').get(jobId) as { status: JobStatus } | undefined;
+    return row?.status ?? null;
+  }
+
+  /** Paused-задачи с автоматической причиной (preempt и легаси-NULL) - для
+   *  подъёма в простое. Чаты-фильтры применяет вызывающий: у него есть
+   *  knowledge о busy-множестве и генерации. */
+  autoResumablePaused(limit = 50): Array<{ id: number; chat_id: number }> {
+    return db
+      .prepare(
+        `SELECT id, chat_id FROM memory_jobs
+         WHERE status = 'paused' AND IFNULL(pause_reason, 'preempt') = 'preempt'
+         ORDER BY id LIMIT ?`
+      )
+      .all(limit) as Array<{ id: number; chat_id: number }>;
   }
 
   /** Жива ли ещё взятая в работу задача (не снята ли в paused/failed извне). */

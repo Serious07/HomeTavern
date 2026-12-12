@@ -452,6 +452,10 @@ router.get('/index/:chatId/stream', authenticate, (req: AuthenticatedRequest, re
     clearTimeout(pendingPause);
     memoryPauseTimers.delete(chatId);
   }
+  // Возврат наблюдателя снимает паузы «чат без вкладок» и preempt-паузы:
+  // фоновая работа привязана к присутствию клиента (§12), вернулся клиент -
+  // догонка продолжается. Ручную паузу не трогаем: её снимает только кнопка.
+  memoryJobs.resume(chatId, 0, ['unwatched', 'preempt']);
   memorySubscribers.set(chatId, (memorySubscribers.get(chatId) ?? 0) + 1);
 
   req.on('close', () => {
@@ -468,7 +472,7 @@ router.get('/index/:chatId/stream', authenticate, (req: AuthenticatedRequest, re
     const timer = setTimeout(() => {
       memoryPauseTimers.delete(chatId);
       if ((memorySubscribers.get(chatId) ?? 0) === 0) {
-        memoryJobs.pause(chatId);
+        memoryQueue.preempt(chatId, undefined, 'unwatched');
       }
     }, 2000);
     if (typeof timer.unref === 'function') timer.unref();
@@ -479,7 +483,9 @@ router.get('/index/:chatId/stream', authenticate, (req: AuthenticatedRequest, re
 router.post('/jobs/pause/:chatId', authenticate, (req: AuthenticatedRequest, res: Response) => {
   const access = ownChat(req, res, req.params.chatId);
   if (!access) return;
-  res.json({ paused: memoryQueue.preempt(access.chatId) });
+  // Ручная пауза: автоматический подъём в простое её не снимает - только
+  // кнопка «Возобновить» / POST /jobs/resume.
+  res.json({ paused: memoryQueue.preempt(access.chatId, undefined, 'manual') });
 });
 
 router.post('/jobs/resume/:chatId', authenticate, (req: AuthenticatedRequest, res: Response) => {

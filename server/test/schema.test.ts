@@ -43,8 +43,19 @@ test('applyMemorySchema повторный: ничего не добавляет
   const second = applyMemorySchema(db);
 
   assert.deepEqual(second.addedChatColumns, [], 'колонки chats добавляются один раз');
+  assert.deepEqual(second.addedTableColumns, [], 'колонки memory-таблиц добавляются один раз');
   assert.deepEqual(second.createdTables, [], 'таблицы создаются один раз');
   assert.deepEqual(second.createdIndexes, [], 'индексы создаются один раз');
+});
+
+test('аддитивная колонка pause_reason на месте и идемпотентна', () => {
+  const columns = (db.prepare('PRAGMA table_info(memory_jobs)').all() as Array<{ name: string }>).map(
+    (column) => column.name
+  );
+  assert.ok(columns.includes('pause_reason'), 'pause_reason добавлен миграцией');
+
+  const third = applyMemorySchema(db);
+  assert.deepEqual(third.addedTableColumns, [], 'повторный прогон колонку не дублирует');
 });
 
 test('все таблицы и индексы схемы памяти на месте', () => {

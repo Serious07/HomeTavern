@@ -218,6 +218,16 @@ export default function MemoryPanel({ chatId, onClose }: MemoryPanelProps) {
                     Пауза заданий
                   </button>
                 )}
+                {(state?.counts.jobs.paused ?? 0) > 0 && (
+                  <button
+                    onClick={() => run('resume', () => memoryApi.resumeJobs(chatId))}
+                    disabled={busy !== null}
+                    className="text-sm px-3 py-1.5 rounded-lg bg-cyan-700 hover:bg-cyan-600 disabled:opacity-50"
+                    title="Вернуть приостановленные задачи в очередь (ручная пауза автоматически не снимается)"
+                  >
+                    {busy === 'resume' ? 'возобновляю…' : `Возобновить (${state?.counts.jobs.paused})`}
+                  </button>
+                )}
               </div>
 
               {suggestions.length > 0 && (
@@ -311,6 +321,7 @@ export default function MemoryPanel({ chatId, onClose }: MemoryPanelProps) {
             <span>
               сид: {state?.seed ? `${state.seed.status} v${state.seed.version} · ${state.seed.hash}` : 'нет'}
               {' · '}задания: {state?.counts.jobs.running ?? 0} в работе, {state?.counts.jobs.queued ?? 0} в очереди
+              {(state?.counts.jobs.paused ?? 0) > 0 && ` · ${state?.counts.jobs.paused} на паузе`}
             </span>
             <button onClick={load} className="text-gray-400 hover:text-gray-200">обновить</button>
           </div>

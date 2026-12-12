@@ -13,6 +13,8 @@ import {
   memorySuggestions,
 } from '../src/memory/repository';
 import { buildNameDictionary, projectEntity, refreshProjection, resolveEntityName } from '../src/memory/resolver';
+import { memoryEventsHub } from '../src/memory/events';
+import { memoryQueue } from '../src/memory/queue';
 
 /**
  * Контур A: репозитории и разрешение сущностей. Это та часть режима, где ошибка
@@ -511,4 +513,110 @@ test('счёт активных сущностей идёт через COUNT и 
   assert.equal(memoryEntities.countActive(chatId), 4);
   memoryEntities.merge(dup.id, keep.id);
   assert.equal(memoryEntities.countActive(chatId), 3, 'слитая сущность уходит из активных');
+});
+
+// === Жизненный цикл paused-задач (§12: «продолжится в простое») ===
+//
+// Пауза без продуманного подъёма - мёртвый тупик: queued-задача, снятая в
+// paused, навсегда блокирует dedupe-постановку новой задачи того же вида, а
+// прерванная на середине бэкфилл-догонка помечалась complete() как done - и
+// остаток истории некому было дочитывать. Тесты держат три правила: причину
+// паузы снимает только уполномоченный подъём; paused на середине выполнения
+// не превращается в done; подъём в простое не трогает чужие чаты.
+
+/** Очистка очереди между тестами жизненного цикла: тик выбирает ГЛОБАЛЬНО
+ *  первую queued-задачу, и остатки предыдущих тестов перехватили бы
+ *  выполнение вместо задачи теста. */
+function drainJobs(): void {
+  db.prepare("UPDATE memory_jobs SET status = 'done' WHERE status <> 'done'").run();
+}
+
+test('очередь: resume с фильтром причин снимает только указанные paused', () => {
+  const chatId = newChat();
+  const preempted = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'project' })!;
+  const manual = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'project' })!;
+  const unwatched = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'project' })!;
+  for (const job of [preempted, manual, unwatched]) memoryJobs.claim(job.id);
+  memoryJobs.pause(chatId, undefined, 'preempt');
+  db.prepare("UPDATE memory_jobs SET pause_reason = 'manual' WHERE id = ?").run(manual.id);
+  db.prepare("UPDATE memory_jobs SET pause_reason = 'unwatched' WHERE id = ?").run(unwatched.id);
+
+  // Возврат наблюдателя снимает preempt- и unwatched-паузы, ручную - нет.
+  // (Viewer return lifts preempt and unwatched pauses, not the manual one.)
+  assert.equal(memoryJobs.resume(chatId, 0, ['preempt', 'unwatched']), 2);
+  assert.equal(memoryJobs.byId(preempted.id)!.status, 'queued');
+  assert.equal(memoryJobs.byId(unwatched.id)!.status, 'queued');
+  assert.equal(memoryJobs.byId(manual.id)!.status, 'paused', 'ручную паузу возврат вкладки не снимает');
+
+  // Явный resume без фильтра снимает всё остальное.
+  // (Explicit resume without filter lifts everything else.)
+  assert.equal(memoryJobs.resume(chatId, 0), 1);
+  assert.equal(memoryJobs.byId(manual.id)!.status, 'queued');
+});
+
+test('очередь: idle-resume поднимает preempt и легаси-NULL, не трогая manual/unwatched', () => {
+  drainJobs();
+  const chatId = newChat();
+  const auto = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'project' })!;
+  const legacy = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'project' })!;
+  const manual = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'project' })!;
+  const unwatched = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'project' })!;
+  for (const job of [auto, legacy, manual, unwatched]) memoryJobs.claim(job.id);
+  memoryJobs.pause(chatId, undefined, 'preempt');
+  // Легаси-строка: поставлена на паузу до введения колонки (NULL).
+  // (Legacy row: paused before the column was introduced (NULL).)
+  db.prepare('UPDATE memory_jobs SET pause_reason = NULL WHERE id = ?').run(legacy.id);
+  db.prepare("UPDATE memory_jobs SET pause_reason = 'manual' WHERE id = ?").run(manual.id);
+  db.prepare("UPDATE memory_jobs SET pause_reason = 'unwatched' WHERE id = ?").run(unwatched.id);
+
+  const resumed = memoryQueue.resumeIdle();
+  assert.ok(resumed >= 2, `preempt и легаси-NULL поднимаются автоматически (resumed=${resumed})`);
+  // (preempt and legacy NULL are resumed automatically.)
+  assert.equal(memoryJobs.byId(auto.id)!.status, 'queued');
+  assert.equal(memoryJobs.byId(legacy.id)!.status, 'queued', 'NULL-причина трактуется как preempt');
+  // (NULL reason is treated as preempt.)
+  assert.equal(memoryJobs.byId(manual.id)!.status, 'paused', 'ручная пауза ждёт кнопки');
+  // (manual pause waits for the button.)
+  assert.equal(memoryJobs.byId(unwatched.id)!.status, 'paused', 'unwatched ждёт возврата вкладки');
+  // (unwatched waits for tab return.)
+
+  // Кнопка «Возобновить» (resume без фильтра) снимает и ручную паузу.
+  // (The "Resume" button (resume without filter) also lifts the manual pause.)
+  memoryQueue.resume(chatId);
+  assert.equal(memoryJobs.byId(manual.id)!.status, 'queued');
+  assert.equal(memoryJobs.byId(unwatched.id)!.status, 'queued');
+});
+
+test('очередь: задача, снятая в paused на середине execute, не помечается done', async () => {
+  drainJobs();
+  const chatId = newChat();
+  const job = memoryJobs.enqueue({ chatId, userId: owner.id, kind: 'project' })!;
+
+  // Подписчик на job.started снимает задачу в paused «посреди выполнения»:
+  // execute('project') преэмепцию не проверяет, а тик - статус после неё.
+  // (A subscriber on job.started removes the task to paused "mid-execution":
+  // execute('project') does not check for preemption, but the tick does.)
+  let pausedOnce = false;
+  const unsubscribe = memoryEventsHub.subscribe(chatId, (event) => {
+    if (event.type === 'job.started' && !pausedOnce) {
+      pausedOnce = true;
+      memoryJobs.pause(chatId, undefined, 'preempt');
+    }
+  });
+  try {
+    await memoryQueue.tick();
+  } finally {
+    unsubscribe();
+  }
+  assert.equal(
+    memoryJobs.byId(job.id)!.status,
+    'paused',
+    'снятая на полпути задача остаётся paused, а не done - checkpoint не стёрт'
+    // (a task removed midway stays paused, not done - checkpoint not erased.)
+  );
+
+  // Подъём в простое возвращает её в очередь и доводит до конца.
+  // (Idle resume returns it to the queue and completes it.)
+  await memoryQueue.tick();
+  assert.equal(memoryJobs.byId(job.id)!.status, 'done');
 });

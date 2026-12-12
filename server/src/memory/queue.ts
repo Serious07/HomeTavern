@@ -14,7 +14,7 @@
 import { llmService } from '../services/llm.service';
 import { memoryEventsHub } from './events';
 import { backfillChat, extractNextBatch } from './extract';
-import { MemoryJob, memoryJobs, memorySeeds } from './repository';
+import { JobPauseReason, MemoryJob, memoryJobs, memorySeeds } from './repository';
 import { refreshProjection } from './resolver';
 import { memoryEnabled, maxConcurrentJobs, getMemorySettings } from './settings';
 
@@ -106,18 +106,46 @@ class MemoryQueue {
   }
 
   /** Приход нового сообщения пользователя: фон уходит в paused с checkpoint (§12). */
-  preempt(chatId: number, checkpoint?: unknown): number {
-    const paused = memoryJobs.pause(chatId, checkpoint);
-    if (paused) memoryEventsHub.emit(chatId, 'job.paused', { paused, reason: 'новое сообщение пользователя' });
+  preempt(chatId: number, checkpoint?: unknown, reason: JobPauseReason = 'preempt'): number {
+    const paused = memoryJobs.pause(chatId, checkpoint, reason);
+    if (paused) {
+      const why =
+        reason === 'manual'
+          ? 'ручная пауза'
+          : reason === 'unwatched'
+            ? 'чат без наблюдателя'
+            : 'новое сообщение пользователя';
+      memoryEventsHub.emit(chatId, 'job.paused', { paused, reason: why });
+    }
     return paused;
   }
 
-  resume(chatId: number, runAfterMs = 0): number {
-    return memoryJobs.resume(chatId, runAfterMs);
+  /** Возврат paused в queued; `reasons` ограничивает, какие паузы снимаются. */
+  resume(chatId: number, runAfterMs = 0, reasons?: JobPauseReason[]): number {
+    return memoryJobs.resume(chatId, runAfterMs, reasons);
+  }
+
+  /**
+   * Подъём preempt-пауз в простое (§12: «продолжится в простое»). Пока чат не
+   * занят генерацией и за ним не идёт выполнения, задачи, снятые приходом
+   * сообщения пользователя (и легаси-NULL), возвращаются в очередь - иначе
+   * бэкфилл длинного чата умирал бы на первой же реплике пользователя.
+   * `unwatched` и `manual` здесь не снимаются: их подъём - возврат вкладки
+   * (SSE) и явная кнопка соответственно.
+   */
+  resumeIdle(): number {
+    let resumed = 0;
+    for (const row of memoryJobs.autoResumablePaused()) {
+      if (this.busy.has(row.chat_id)) continue;
+      if (llmService.isGenerating(row.chat_id)) continue;
+      resumed += memoryJobs.resume(row.chat_id, 0, ['preempt']);
+    }
+    return resumed;
   }
 
   async tick(): Promise<void> {
     this.lastTickAt = new Date().toISOString();
+    this.resumeIdle();
     if (this.busy.size >= maxConcurrentJobs()) return;
 
     const job = memoryJobs.pickNext([...this.busy]);
@@ -126,7 +154,7 @@ class MemoryQueue {
     // Одна модель на одном GPU: фоновый вызов во время ответа пользователя
     // крадёт у ответа время, поэтому задача ждёт освобождения слота.
     if (llmService.isGenerating(job.chat_id)) {
-      memoryJobs.resume(job.chat_id, 5000);
+      memoryJobs.resume(job.chat_id, 5000, ['preempt']);
       return;
     }
 
@@ -137,8 +165,18 @@ class MemoryQueue {
 
     try {
       const detail = await this.execute(job);
-      memoryJobs.complete(job.id);
-      memoryEventsHub.emit(job.chat_id, 'job.done', { jobId: job.id, kind: job.kind, ...detail });
+      // Задачу могли снять в paused на середине выполнения (приход сообщения,
+      // закрытие вкладки, ручная пауза): complete() затёр бы paused меткой
+      // done и стёр checkpoint - «остановленная на полпути» бэкфилл-догонка
+      // считалась бы завершённой, и остаток истории некому было бы дочитывать.
+      // Paused-задачу не трогаем: её поднимет resumeIdle (preempt), возврат
+      // вкладки (unwatched) или кнопка (manual) - и продолжение идёт с курсора.
+      if (memoryJobs.statusOf(job.id) === 'paused') {
+        memoryEventsHub.emit(job.chat_id, 'job.paused', { jobId: job.id, kind: job.kind, reason: 'снята на середине выполнения' });
+      } else {
+        memoryJobs.complete(job.id);
+        memoryEventsHub.emit(job.chat_id, 'job.done', { jobId: job.id, kind: job.kind, ...detail });
+      }
     } catch (error) {
       const message = (error as Error).message ?? String(error);
       this.lastError = message;
