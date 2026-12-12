@@ -113,6 +113,11 @@ const SettingsPage: React.FC = () => {
   const [dialogTaggingEnabled, setDialogTaggingEnabled] = useState<boolean>(true);
   const [dialogTaggingLoading, setDialogTaggingLoading] = useState<boolean>(false);
 
+  // Глобальный выключатель защиты от дословных повторов: перекрывает настройку
+  // подключения. Выключен = защита не работает ни в одном чате пользователя.
+  const [repetitionGuardEnabled, setRepetitionGuardEnabled] = useState<boolean>(true);
+  const [repetitionGuardLoading, setRepetitionGuardLoading] = useState<boolean>(false);
+
   // Compression settings
   const [compressionInstructions, setCompressionInstructions] = useState<string>('');
   const [compressionLoading, setCompressionLoading] = useState<boolean>(false);
@@ -222,6 +227,11 @@ const SettingsPage: React.FC = () => {
         if (data?.dialog_tagging_enabled !== undefined) {
           setDialogTaggingEnabled(data.dialog_tagging_enabled === 'true');
         }
+        // Семантика как у серверного isRepetitionGuardEnabled: по умолчанию
+        // включено, выключается только явным значением 'false'
+        if (data?.repetition_guard_enabled !== undefined) {
+          setRepetitionGuardEnabled(data.repetition_guard_enabled !== 'false');
+        }
         if (data?.compression_system_instructions !== undefined) {
           setCompressionInstructions(data.compression_system_instructions || '');
         }
@@ -285,6 +295,20 @@ const SettingsPage: React.FC = () => {
       setDialogTaggingEnabled(!newValue); // Revert on error
     } finally {
       setDialogTaggingLoading(false);
+    }
+  };
+
+  const handleRepetitionGuardToggle = async () => {
+    const newValue = !repetitionGuardEnabled;
+    setRepetitionGuardEnabled(newValue);
+    setRepetitionGuardLoading(true);
+    try {
+      await api.put('/settings', { key: 'repetition_guard_enabled', value: String(newValue) });
+    } catch (error) {
+      console.error('Failed to save repetition guard setting:', error);
+      setRepetitionGuardEnabled(!newValue); // Revert on error
+    } finally {
+      setRepetitionGuardLoading(false);
     }
   };
 
@@ -789,6 +813,44 @@ const SettingsPage: React.FC = () => {
                   <span
                     className={`${
                       dialogTaggingEnabled ? 'translate-x-5' : 'translate-x-0'
+                    } inline-block h-6 w-6 transform rounded-full bg-white shadow transition duration-200 ease-in-out`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            {/* Repetition guard section (глобальный выключатель защиты от повторов) */}
+            <div className="bg-gray-800/50 rounded-2xl border border-gray-700 p-6">
+              <h2 className="text-xl font-bold text-white mb-2">Защита от повторов</h2>
+              <p className="text-sm text-gray-400 mb-6">
+                Если новый ответ ассистента начинает дословно как предыдущий, генерация
+                обрывается и повторяется один раз с другим сэмплированием. Когда защита
+                включена, дополнительно действует настройка «Защита от дословных повторов»
+                на странице «Подключения».
+              </p>
+
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-gray-300 font-medium">Защита от дословных повторов</p>
+                  <p className="text-sm text-gray-400 mt-1">
+                    Выключите, если сообщения по сюжету должны начинаться одинаково и защита
+                    срабатывает ложно: генерация никогда не будет прерываться из-за повтора
+                    начала ответа.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleRepetitionGuardToggle}
+                  disabled={repetitionGuardLoading}
+                  className={`${
+                    repetitionGuardEnabled ? 'bg-blue-600' : 'bg-gray-400'
+                  } relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full p-0.5 transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 focus:ring-offset-gray-900`}
+                  role="switch"
+                  aria-checked={repetitionGuardEnabled}
+                >
+                  <span
+                    className={`${
+                      repetitionGuardEnabled ? 'translate-x-5' : 'translate-x-0'
                     } inline-block h-6 w-6 transform rounded-full bg-white shadow transition duration-200 ease-in-out`}
                   />
                 </button>

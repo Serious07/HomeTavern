@@ -54,6 +54,22 @@ export function isDialogTaggingEnabled(userId: number): boolean {
 }
 
 /**
+ * Проверяет, не выключен ли глобально защита от дословных повторов для пользователя.
+ * По умолчанию возвращает true (защита работает согласно настройке подключения).
+ * Выключается только значением 'false' — когда защита срабатывает ложно, например
+ * если сообщения по сюжету должны начинаться одинаково.
+ */
+export function isRepetitionGuardEnabled(userId: number): boolean {
+  try {
+    const setting = db.prepare('SELECT value FROM settings WHERE user_id = ? AND key = ?').get(userId, 'repetition_guard_enabled');
+    // По умолчанию true — если настройки нет, защита включена
+    return setting?.value !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+/**
  * Оценивает количество токенов в тексте.
  * На основе данных из ошибки: 56266 токенов для 77923 символов = 1.385 символов на токен.
  * Добавляем запас ~20% на структуру сообщений, role tokens и separators.
@@ -1419,6 +1435,7 @@ export class LLMService {
       finalMaxOutput: number;
       stopTokens: string[] | null;
       messagesCount: number;
+      repetitionGuard: boolean;
     }
   ): void {
     let logContent = '';
@@ -1448,7 +1465,7 @@ export class LLMService {
     logContent += `thinking_control: ${this.thinkingControl}\n`;
     logContent += `sampling: temperature=${requestBody.temperature}, top_p=${requestBody.top_p}, top_k=${requestBody.top_k ?? 'не отправляется'}, min_p=${requestBody.min_p ?? 'не отправляется'}\n`;
     logContent += `chat_template_kwargs: ${JSON.stringify(requestBody.chat_template_kwargs ?? {})}\n`;
-    logContent += `repetition_guard: ${this.repetitionGuard}\n`;
+    logContent += `repetition_guard: ${meta.repetitionGuard}\n`;
     logContent += `useContextLimits: ${this.useContextLimits}\n`;
     logContent += `messages count: ${meta.messagesCount}\n`;
     logContent += `\n`;
@@ -1559,9 +1576,13 @@ export class LLMService {
    * прецедентом для жадного декодинга, и модель начинает копировать его снова
    * (в чате 734 оказалось три байт-идентичных сообщения подряд, и генерация
    * застряла в цикле). Удаляем более поздний дубликат, первый ход оставляем.
+   *
+   * Флаг защиты передаётся параметром: он вычисляется на каждый запрос
+   * (настройка подключения + глобальный выключатель пользователя), а поле
+   * инстанса LLMService общее для всех пользователей.
    */
-  private stripDuplicateAssistantTurns(messages: LLMMessage[]): LLMMessage[] {
-    if (!this.repetitionGuard || messages.length < 2) return messages;
+  private stripDuplicateAssistantTurns(messages: LLMMessage[], guardEnabled: boolean): LLMMessage[] {
+    if (!guardEnabled || messages.length < 2) return messages;
 
     const seenAssistant = new Set<string>();
     const result: LLMMessage[] = [];
@@ -1842,11 +1863,18 @@ export class LLMService {
       // (e.g., Magnum-v4) — merges consecutive same-role messages
       messages = this.normalizeRoleAlternation(messages);
 
+      // Эффективная защита от повторов для этого запроса: настройка подключения
+      // И глобальный выключатель в «Настройках» пользователя. Выключенный
+      // выключатель перекрывает всё. Флаг считается на каждый запрос, а не
+      // пишется в поле инстанса: LLMService синглтон, состояние подключений
+      // общее для всех пользователей.
+      const repetitionGuardActive = this.repetitionGuard && isRepetitionGuardEnabled(userId);
+
       // Защита от дословных повторов: убираем из истории assistant-ходы, которые
       // уже являются копией более раннего хода. Без этого один дубликат в истории
       // (в чате 734 их было три байт-идентичных подряд) продолжает порождать копии
       // даже при нормальном сэмплировании.
-      messages = this.stripDuplicateAssistantTurns(messages);
+      messages = this.stripDuplicateAssistantTurns(messages, repetitionGuardActive);
 
       // Проверяем наличие клиента
       if (!this.client) {
@@ -1945,7 +1973,7 @@ export class LLMService {
         // бесполезен и лишь закрепляет цикл в истории. Такой поток обрывается, а
         // одна повторная попытка идёт с другим сэмплированием (см.
         // buildRepetitionRetryOverrides). maxAttempts = 1, если защита выключена.
-        const maxAttempts = this.repetitionGuard && this.repetitionAutoRetry ? 2 : 1;
+        const maxAttempts = repetitionGuardActive && this.repetitionAutoRetry ? 2 : 1;
         let attempt = 0;
 
         while (attempt < maxAttempts) {
@@ -1964,6 +1992,7 @@ export class LLMService {
             finalMaxOutput,
             stopTokens,
             messagesCount: messages.length,
+            repetitionGuard: repetitionGuardActive,
           });
 
           console.log(`[LLMService.generateStream] >>> Attempt ${attempt}/${maxAttempts}`);
@@ -2159,7 +2188,7 @@ export class LLMService {
           // началом предыдущего хода ассистента, генерация обрывается - дальше
           // будет только хуже, а дубликат ушёл бы в историю и закрепил цикл
           streamedContent += content;
-          if (this.repetitionGuard && !repetitionDetected && this.looksLikeRepetitionOf(streamedContent, previousAssistantContent)) {
+          if (repetitionGuardActive && !repetitionDetected && this.looksLikeRepetitionOf(streamedContent, previousAssistantContent)) {
             repetitionDetected = true;
             break;
           }
