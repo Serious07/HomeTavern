@@ -583,6 +583,35 @@ test('откат/возврат факта по скрытию: show подни�
   assert.equal(memoryFacts.byId(single.fact.id)!.status, 'active', 'одиночный факт на видимом m1 не затронут');
 });
 
+test('hide не трогает superseded-факты: show не воскрешает вытесненное состояние', () => {
+  const chatId = newChat();
+  const insMsg = db.prepare('INSERT INTO messages (chat_id, role, content, hidden) VALUES (?, ?, ?, 0)');
+  const m1 = Number(insMsg.run(chatId, 'user', 'первое состояние').lastInsertRowid);
+  const m2 = Number(insMsg.run(chatId, 'assistant', 'второе состояние').lastInsertRowid);
+  const { entity } = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Свидетель' });
+
+  // Лента вытесняет старый state новым: F1 уходит в superseded ЗАМЕНОЙ,
+  // а не слиянием (merge_superseded=0).
+  // (The ribbon supersedes the old state with the new: F1 goes to superseded
+  // by REPLACEMENT, not by merge.)
+  const old = memoryFacts.append({ chatId, entityId: entity.id, kind: 'state', text: 'старое состояние', messageIds: [m1] });
+  const fresh = memoryFacts.append({ chatId, entityId: entity.id, kind: 'state', text: 'новое состояние', messageIds: [m2] });
+  assert.equal(memoryFacts.byId(old.fact.id)!.status, 'superseded');
+
+  // Скрытие источника уже вытесненного факта не должно его трогать:
+  // иначе show вернул бы два активных state на один слот.
+  // (Hiding the source of an already-superseded fact must not touch it:
+  // otherwise show would bring back two active states for one slot.)
+  db.prepare('UPDATE messages SET hidden = 1 WHERE id = ?').run(m1);
+  assert.equal(memoryFacts.retractForMessage(m1), 0, 'superseded-строка не отзывается');
+  assert.equal(memoryFacts.byId(old.fact.id)!.status, 'superseded');
+
+  db.prepare('UPDATE messages SET hidden = 0 WHERE id = ?').run(m1);
+  assert.equal(memoryFacts.restoreForMessage(m1), 0, 'restore поднимает только retracted');
+  assert.equal(memoryFacts.byId(old.fact.id)!.status, 'superseded', 'вытесненный заменой факт остаётся историей ленты');
+  assert.equal(memoryFacts.byId(fresh.fact.id)!.status, 'active');
+});
+
 test('счёт активных сущностей идёт через COUNT и не включает merged', () => {
   const chatId = newChat();
   memoryEntities.upsert({ chatId, kind: 'npc', name: 'Альфа' });

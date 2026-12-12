@@ -489,8 +489,19 @@ export class MemoryFactsRepository {
     db.prepare("UPDATE memory_facts SET status = 'retracted' WHERE id = ?").run(factId);
   }
 
+  /**
+   * Откат (retcon): факт уходит в `retracted`, текст остаётся - историю не
+   * правим. Трогаем ТОЛЬКО активные: `superseded`-строки - история ленты
+   * (вытеснены заменой state), и скрытие сообщения не имеет их права касаться:
+   * иначе `show` воскресил бы вытесненный факт рядом с более новым активным -
+   * два активных state на один слот.
+   */
   retractForMessage(messageId: number): number {
-    const info = db.prepare("UPDATE memory_facts SET status = 'retracted' WHERE id IN (SELECT fact_id FROM memory_fact_refs WHERE message_id = ?)").run(messageId);
+    const info = db
+      .prepare(
+        "UPDATE memory_facts SET status = 'retracted' WHERE status = 'active' AND id IN (SELECT fact_id FROM memory_fact_refs WHERE message_id = ?)"
+      )
+      .run(messageId);
     return info.changes;
   }
 
