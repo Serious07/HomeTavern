@@ -239,9 +239,11 @@ test('событие заводится сущностью kind=event с кле�
 
 test('разрешение сущностей: слияние обратимо и не оставляет активных следов', () => {
   const chatId = newChat();
+  const insMsg = db.prepare('INSERT INTO messages (chat_id, role, content, hidden) VALUES (?, ?, ?, 0)');
+  const m1 = Number(insMsg.run(chatId, 'user', 'реплика про выпивку').lastInsertRowid);
   const primary = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Кром Молот' }).entity;
   const duplicate = memoryEntities.upsert({ chatId, kind: 'npc', name: 'кузнец Кром' }).entity;
-  memoryFacts.append({ chatId, entityId: duplicate.id, kind: 'state', text: 'пьёт', messageIds: [1] });
+  const fact = memoryFacts.append({ chatId, entityId: duplicate.id, kind: 'state', text: 'пьёт', messageIds: [m1] });
 
   const merged = memoryEntities.merge(duplicate.id, primary.id);
   assert.equal(merged.ok, true);
@@ -257,6 +259,58 @@ test('разрешение сущностей: слияние обратимо �
 
   assert.equal(memoryEntities.unmerge(duplicate.id).ok, true);
   assert.equal(memoryEntities.byId(duplicate.id)!.status, 'active');
+  assert.equal(
+    memoryFacts.byId(fact.fact.id)!.status,
+    'active',
+    'unmerge возвращает слитые merge-ем факты обратно в ленту (§8.2.5)'
+  );
+});
+
+test('unmerge возвращает только merge-снятое: история ленты и скрытый источник не воскресают', () => {
+  const chatId = newChat();
+  const insMsg = db.prepare('INSERT INTO messages (chat_id, role, content, hidden) VALUES (?, ?, ?, 0)');
+  const m1 = Number(insMsg.run(chatId, 'user', 'первая').lastInsertRowid);
+  const m2 = Number(insMsg.run(chatId, 'assistant', 'вторая').lastInsertRowid);
+  const m3 = Number(insMsg.run(chatId, 'user', 'третья').lastInsertRowid);
+
+  const a = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Свидетель А' }).entity;
+  const b = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Свидетель Б' }).entity;
+  memoryLinks.add({ chatId, fromEntityId: a.id, toEntityId: b.id, kind: 'knows', asOfMessageId: m3, messageIds: [m3] });
+
+  // Лента state: старый факт вытесняется новым ЗАМЕНОЙ (merge_superseded=0) -
+  // это история ленты, а не след слияния.
+  // (State ribbon: the old fact is superseded by REPLACEMENT (merge_superseded=0) -
+  // this is ribbon history, not a merge trace.)
+  memoryFacts.append({ chatId, entityId: a.id, kind: 'state', text: 'старое состояние', messageIds: [m1] });
+  const fresh = memoryFacts.append({ chatId, entityId: a.id, kind: 'state', text: 'новое состояние', messageIds: [m2] });
+  // Факт на m3: его снимет merge, а m3 скроем до unmerge.
+  // (Fact on m3: merge will remove it, and m3 will be hidden before unmerge.)
+  const mergeFact = memoryFacts.append({ chatId, entityId: a.id, kind: 'trait', text: 'черта', messageIds: [m3] });
+
+  memoryEntities.merge(a.id, b.id);
+  db.prepare('UPDATE messages SET hidden = 1 WHERE id = ?').run(m3);
+  memoryEntities.unmerge(a.id);
+
+  assert.equal(
+    memoryFacts.byId(fresh.fact.id)!.status,
+    'active',
+    'факт, снятый merge-ем, вернулся: его источник видим'
+    // (The fact removed by merge came back: its source is visible.)
+  );
+  assert.equal(
+    memoryFacts.byId(mergeFact.fact.id)!.status,
+    'superseded',
+    'скрытый источник во время слияния блокирует возврат факта'
+    // (A hidden source during merge blocks the fact from returning.)
+  );
+  const oldState = memoryFacts.forEntity(a.id, { includeSuperseded: true }).find((f) => f.text === 'старое состояние');
+  assert.equal(oldState!.status, 'superseded', 'вытесненный ЗАМЕНОЙ факт остаётся историей ленты');
+  // (A fact superseded by REPLACEMENT remains as ribbon history.)
+  assert.ok(
+    memoryLinks.forEntity(a.id).length >= 1,
+    'связь, снятая merge-ем, возвращается безусловно: у связей нет индекса ссылок на сообщения'
+    // (A link removed by merge is returned unconditionally: links have no index of references to messages.)
+  );
 });
 
 test('проекция считается из ленты: свежий факт на слот, старые не попадают', () => {

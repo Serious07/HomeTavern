@@ -266,7 +266,12 @@ export class MemoryEntitiesRepository {
     ).run(JSON.stringify(projection), salience, openThreads, entityId);
   }
 
-  /** Слияние обратимо: исходная запись остаётся, но выпадает из активных (§8.2.5). */
+  /**
+   * Слияние обратимо (§8.2.5): исходная запись остаётся, но выпадает из
+   * активных. Факты и связи, снятые слиянием, помечаются `merge_superseded` -
+   * этот флаг отличает их от вытесненных заменой state (история ленты), и
+   * только они возвращаются в active при unmerge.
+   */
   merge(fromEntityId: number, intoEntityId: number): { ok: boolean; error?: string } {
     const from = this.byId(fromEntityId);
     const into = this.byId(intoEntityId);
@@ -283,22 +288,58 @@ export class MemoryEntitiesRepository {
         JSON.stringify(dedupeNames([...into.aliases, from.name, ...from.aliases])),
         into.id
       );
-      db.prepare('UPDATE memory_facts SET status = \'superseded\' WHERE entity_id = ? AND status = \'active\'').run(from.id);
-      db.prepare('UPDATE memory_links SET status = \'superseded\' WHERE from_entity_id = ? AND status = \'active\'').run(from.id);
-      db.prepare('UPDATE memory_links SET status = \'superseded\' WHERE to_entity_id = ? AND status = \'active\'').run(from.id);
+      db.prepare(
+        "UPDATE memory_facts SET status = 'superseded', merge_superseded = 1 WHERE entity_id = ? AND status = 'active'"
+      ).run(from.id);
+      db.prepare(
+        "UPDATE memory_links SET status = 'superseded', merge_superseded = 1 WHERE from_entity_id = ? AND status = 'active'"
+      ).run(from.id);
+      db.prepare(
+        "UPDATE memory_links SET status = 'superseded', merge_superseded = 1 WHERE to_entity_id = ? AND status = 'active'"
+      ).run(from.id);
     })();
 
     return { ok: true };
   }
 
+  /**
+   * Обратимость слияния (§8.2.5): сущность становится активной снова, и
+   * возвращаются ТОЛЬКО те факты и связи, которые сняло само слияние
+   * (`merge_superseded = 1`). Вытесненные заменой state до слияния остаются
+   * superseded - лента фактов не переписывается задним числом.
+   *
+   * Факт возвращается, только если все его опорные сообщения снова видимы
+   * (то же правило, что у restoreForMessage): скрытое или удалённое сообщение
+   * во время слияния не даёт стёртому факту воскреснуть. У связей индекса
+   * ссылок на сообщения нет, они возвращаются безусловно.
+   *
+   * Алиасы, всосанные слиянием в целевую сущность, не откатываются: они
+   * удерживают старые ссылки на имя и после unmerge (иначе запись снова
+   * стала бы невидимой для разрешения имён).
+   */
   unmerge(entityId: number): { ok: boolean; error?: string } {
     const entity = this.byId(entityId);
     if (!entity) return { ok: false, error: 'нет такой сущности' };
     if (entity.status !== 'merged') return { ok: false, error: 'сущность не была слита' };
 
-    db.prepare("UPDATE memory_entities SET status = 'active', merged_into_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(
-      entityId
-    );
+    db.transaction(() => {
+      db.prepare("UPDATE memory_entities SET status = 'active', merged_into_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(
+        entityId
+      );
+      db.prepare(
+        `UPDATE memory_facts
+         SET status = 'active', merge_superseded = 0
+         WHERE entity_id = ? AND merge_superseded = 1
+           AND (SELECT COUNT(*) FROM memory_fact_refs r WHERE r.fact_id = memory_facts.id)
+             = (SELECT COUNT(*) FROM memory_fact_refs r
+                  JOIN messages m ON m.id = r.message_id
+                 WHERE r.fact_id = memory_facts.id AND m.hidden = 0)`
+      ).run(entityId);
+      db.prepare(
+        "UPDATE memory_links SET status = 'active', merge_superseded = 0 WHERE (from_entity_id = ? OR to_entity_id = ?) AND merge_superseded = 1"
+      ).run(entityId, entityId);
+    })();
+
     return { ok: true };
   }
 

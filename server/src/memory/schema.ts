@@ -43,6 +43,11 @@ const MEMORY_TABLE_COLUMNS: ReadonlyArray<readonly [string, string, string]> = [
   // поднимаются автоматически в простое; 'unwatched' (чат без вкладок) -
   // только при возврате наблюдателя; 'manual' - только явным resume.
   ['memory_jobs', 'pause_reason', 'TEXT'],
+  // Флаг «этот superseded поставило слияние сущностей» (§8.2.5): только такие
+  // строки возвращаются в active при unmerge. Вытесненные заменой state -
+  // история ленты - остаются superseded навсегда.
+  ['memory_facts', 'merge_superseded', 'INTEGER NOT NULL DEFAULT 0'],
+  ['memory_links', 'merge_superseded', 'INTEGER NOT NULL DEFAULT 0'],
 ];
 
 const TABLES: ReadonlyArray<readonly [string, string]> = [
@@ -107,6 +112,7 @@ const TABLES: ReadonlyArray<readonly [string, string]> = [
       overridable         INTEGER NOT NULL DEFAULT 0,
       supersedes_fact_id  INTEGER,
       status              TEXT NOT NULL DEFAULT 'active',
+      merge_superseded    INTEGER NOT NULL DEFAULT 0,
       created_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (chat_id)   REFERENCES chats(id) ON DELETE CASCADE,
       FOREIGN KEY (entity_id) REFERENCES memory_entities(id) ON DELETE CASCADE
@@ -133,6 +139,7 @@ const TABLES: ReadonlyArray<readonly [string, string]> = [
       as_of_message_id   INTEGER NOT NULL,
       source_message_ids TEXT NOT NULL DEFAULT '[]',
       status             TEXT NOT NULL DEFAULT 'active',
+      merge_superseded   INTEGER NOT NULL DEFAULT 0,
       created_at         DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (chat_id)        REFERENCES chats(id) ON DELETE CASCADE,
       FOREIGN KEY (from_entity_id) REFERENCES memory_entities(id) ON DELETE CASCADE,
