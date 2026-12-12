@@ -109,6 +109,24 @@ const parseJsonObject = (raw: unknown): Record<string, string> | null => {
   }
 };
 
+/**
+ * Как parseJsonArray, но для массивов id: числа, а не строки. parseJsonArray
+ * (map(String)) молча превращал source_message_ids в строки, хотя тип
+ * объявлен number[]: ссылки фактов в whitelist композера (Set<number>)
+ * переставали совпадать с read_messages, и законные запросы агента прочитать
+ * сообщение, закреплённое за фактом, уходили в rejected.
+ */
+const parseIdArray = (raw: unknown): number[] => {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(String(raw));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((value) => Number(value)).filter((value) => Number.isFinite(value));
+  } catch {
+    return [];
+  }
+};
+
 const mapEntity = (row: any): MemoryEntity => ({
   ...row,
   aliases: parseJsonArray(row.aliases),
@@ -117,7 +135,7 @@ const mapEntity = (row: any): MemoryEntity => ({
 
 const mapFact = (row: any): MemoryFact => ({
   ...row,
-  source_message_ids: parseJsonArray(row.source_message_ids),
+  source_message_ids: parseIdArray(row.source_message_ids),
 });
 
 function dedupeNames(names: Array<string | undefined>): string[] {
@@ -601,7 +619,7 @@ export class MemoryLinksRepository {
          ORDER BY as_of_message_id DESC LIMIT ?`
       )
       .all(entityId, entityId, limit) as any[];
-    return rows.map((row) => ({ ...row, source_message_ids: parseJsonArray(row.source_message_ids) }));
+    return rows.map((row) => ({ ...row, source_message_ids: parseIdArray(row.source_message_ids) }));
   }
 
   counts(chatId: number): number {
@@ -689,7 +707,7 @@ export class MemoryEventsRepository {
          LIMIT ?`
       )
       .all(chatId, limit) as any[];
-    return rows.map((row) => ({ ...row, participants: parseJsonArray(row.participants).map(Number) }));
+    return rows.map((row) => ({ ...row, participants: parseIdArray(row.participants) }));
   }
 
   /** События, в которых сущность участвует (для хронологии сущности, §8.3). */
@@ -706,7 +724,7 @@ export class MemoryEventsRepository {
          LIMIT ?`
       )
       .all(entityId, limit) as any[];
-    return rows.map((row) => ({ ...row, participants: parseJsonArray(row.participants).map(Number) }));
+    return rows.map((row) => ({ ...row, participants: parseIdArray(row.participants) }));
   }
 
   counts(chatId: number): number {
@@ -771,7 +789,7 @@ export class MemorySuggestionsRepository {
   }
 
   private map(row: any): MemorySuggestion {
-    return { ...row, message_ids: parseJsonArray(row.message_ids).map(Number) };
+    return { ...row, message_ids: parseIdArray(row.message_ids) };
   }
 
   byId(id: number): MemorySuggestion | null {

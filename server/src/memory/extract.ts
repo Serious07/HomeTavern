@@ -94,6 +94,16 @@ const renderMessages = (rows: MessageRow[], maxCharsPerMessage: number): string 
     })
     .join('\n');
 
+/** Число годных строк в разборе - «есть ли что-то извлечённое» (порог ретрая). */
+const countParsedItems = (parsed: ParsedExtraction): number =>
+  parsed.entities.length +
+  parsed.updates.length +
+  parsed.identities.length +
+  parsed.facts.length +
+  parsed.links.length +
+  parsed.events.length +
+  parsed.heroState.length;
+
 export async function extractNextBatch(
   chatId: number,
   userId: number,
@@ -102,6 +112,13 @@ export async function extractNextBatch(
     onToken?: (token: string) => void;
     onReasoning?: (token: string) => void;
     maxCharsPerMessage?: number;
+    /**
+     * Вызов модели. В бою - LLMService со всеми опциями вспомогательного
+     * прохода; в контуре A подставляется заготовленный ответ, чтобы логику
+     * области, whitelist и ретрая можно было проверить без эндпоинта
+     * (тот же seam, что у composeMemory).
+     */
+    call?: (messages: Array<{ role: string; content: string }>) => Promise<string>;
   } = {}
 ): Promise<ExtractionOutcome> {
   const startedAt = Date.now();
@@ -169,37 +186,69 @@ export async function extractNextBatch(
 
   const usage = { promptTokens: null as number | null, completionTokens: null as number | null, reasoningTokens: null as number | null };
 
-  // Батч экстрактора на reasoning 8192 считается минутами; дедлайн сторожит
-  // только префилл - первый выданный токен его снимает (обрывать генерацию
-  // посреди размышления нельзя), а зависший без ответа эндпоинт падает с
-  // внятной причиной, а не вечным висением очереди.
-  const deadline = withDeadline(settings.aux_timeout_ms, 'батч извлечения', options.signal);
-  let answer: string;
-  try {
-    answer = await llmService.generateFromPrompt('', {
-      messages: [
-        { role: 'system', content: EXTRACTION_SYSTEM },
-        { role: 'user', content: userBlock },
-      ],
-      temperature: 0.2,
-      maxTokens: settings.reasoning_budget_extractor + ANSWER_MARGIN_TOKENS,
-      reasoningBudgetTokens: settings.reasoning_budget_extractor,
-      reasoning: settings.reasoning,
-      signal: deadline.signal,
-      onProgress: deadline.progress,
-      onToken: options.onToken,
-      onReasoning: options.onReasoning,
-      onUsage: (raw: any) => {
-        usage.promptTokens = raw?.prompt_tokens ?? null;
-        usage.completionTokens = raw?.completion_tokens ?? null;
-        usage.reasoningTokens = raw?.completion_tokens_details?.reasoning_tokens ?? null;
-      },
+  /**
+   * Вызов модели: в бою - LLMService со своим дедлайном на попытку (сторожит
+   * только префилл: первый выданный токен снимает таймер, обрывать генерацию
+   * посреди размышления нельзя), в контуре A - подставленный `options.call`.
+   */
+  const callModel: (messages: Array<{ role: string; content: string }>) => Promise<string> =
+    options.call ??
+    ((messages) => {
+      // Батч экстрактора на reasoning 8192 считается минутами; дедлайн
+      // сторожит только префилл, а зависший без ответа эндпоинт падает с
+      // внятной причиной, а не вечным висением очереди.
+      const deadline = withDeadline(settings.aux_timeout_ms, 'батч извлечения', options.signal);
+      return llmService
+        .generateFromPrompt('', {
+          messages: messages as any,
+          temperature: 0.2,
+          maxTokens: settings.reasoning_budget_extractor + ANSWER_MARGIN_TOKENS,
+          reasoningBudgetTokens: settings.reasoning_budget_extractor,
+          reasoning: settings.reasoning,
+          signal: deadline.signal,
+          onProgress: deadline.progress,
+          onToken: options.onToken,
+          onReasoning: options.onReasoning,
+          onUsage: (raw: any) => {
+            usage.promptTokens = raw?.prompt_tokens ?? null;
+            usage.completionTokens = raw?.completion_tokens ?? null;
+            usage.reasoningTokens = raw?.completion_tokens_details?.reasoning_tokens ?? null;
+          },
+        })
+        .finally(deadline.done);
     });
-  } finally {
-    deadline.done();
-  }
 
-  const parsed: ParsedExtraction = parseExtractionOutput(answer);
+  const baseMessages = [
+    { role: 'system', content: EXTRACTION_SYSTEM },
+    { role: 'user', content: userBlock },
+  ];
+
+  let answer = await callModel(baseMessages);
+  let parsed = parseExtractionOutput(answer);
+
+  // Один повтор при полностью нераспарсенном выводе: модель чаще теряет
+  // формат с первого ответа, чем с уточнённого повтора (тот же паттерн, что
+  // у ретрая композера). Повтор только когда первый вызов не дал НИ ОДНОЙ
+  // годной строки - потеря батча целиком стоит лишних минут; частичный
+  // разбор с парой rejected-строк не повторяем: строки уже видны в результате
+  // задачи, а повтор рискует тем, что уже разобранное. Курсор при этом
+  // двигается в любом случае: залипшая очередь дороже батча из двух реплик,
+  // а parseOk:false доезжает до job.done.
+  if (!parsed.ok && countParsedItems(parsed) === 0) {
+    answer = await callModel([
+      ...baseMessages,
+      {
+        role: 'user',
+        content:
+          'Предыдущий ответ не разобран: в нём нет ни одного ожидаемого раздела или строки. ' +
+          'Ответь ОДНИМ сообщением строго разделами формата: СУЩНОСТИ, ОБНОВЛЕНИЯ, ИДЕНТИЧНОСТЬ, ФАКТЫ, СВЯЗИ, СОБЫТИЯ, СОСТОЯНИЕ ГГ - ' +
+          'заголовки с двоеточием, под заголовками строки по образцу. Пустой раздел - только заголовок. ' +
+          'Никакого текста до первого заголовка и после последнего.',
+      },
+    ]);
+    const retry = parseExtractionOutput(answer);
+    if (countParsedItems(retry) > 0) parsed = retry;
+  }
   const outcome: ExtractionOutcome = {
     ...empty,
     processedFromId: region[0].id,
