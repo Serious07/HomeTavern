@@ -34,13 +34,22 @@ export interface MemoryTurnSuccess {
 
 export type MemoryTurn = MemoryTurnFailure | MemoryTurnSuccess;
 
-/** Лимит контекста: тот же источник, что у «статистики контекста» (§9.4). */
-async function resolveContextLimit(chatId: number, userId: number, settings: MemorySettings): Promise<number> {
+/**
+ * Лимит контекста для бюджета памяти (§9.4). Берётся из подключения, а не из
+ * `getChatContextStats`: этот метод для memory-чата тянет ВСЮ историю
+ * (buildPromptTextForChat + токенизация всей переписки + ленивый перевод
+ * каждого сообщения) ради цифры «экономика» на полосе статистики - на
+ * критическом пути хода это секунды и нагрузка на больших чатах - ровно то,
+ * от чего режим и экономит. `resolveContextLimit(userId)` - тот самый
+ * источник, который статистика использует внутри: context_length
+ * подключения -> /props -> /v1/model, с кэшем и без обращения к messages.
+ */
+async function resolveContextLimit(userId: number, settings: MemorySettings): Promise<number> {
   try {
-    const stats = await contextService.getChatContextStats(chatId, userId, false);
-    if (stats?.contextLimit && stats.contextLimit > 4096) return stats.contextLimit;
+    const resolved = await contextService.resolveContextLimit(userId);
+    if (resolved?.limit && resolved.limit > 4096) return resolved.limit;
   } catch {
-    /* статистика не обязательна: ниже запасной вариант из подключения */
+    /* эндпоинт недоступен: ниже запасной вариант из подключения */
   }
 
   const connection = llmService.getActiveConnection(userId);
@@ -69,7 +78,7 @@ export async function prepareMemoryTurn(
   }
 
   const settings = getMemorySettings(userId);
-  const contextLimit = await resolveContextLimit(chatId, userId, settings);
+  const contextLimit = await resolveContextLimit(userId, settings);
 
   // Цикл агента виден в ленте так же, как фоновые задачи: тот же набор событий
   // (job.started → token → job.done) уходит в SSE-хаб воркера, и клиентский хук
@@ -187,7 +196,7 @@ export async function previewAssembledPrompt(
   if (!seed) return { ok: false, reason: 'no-seed', message: 'У чата ещё нет сида - подготовь чат' };
 
   const settings = getMemorySettings(userId);
-  const contextLimit = await resolveContextLimit(chatId, userId, settings);
+  const contextLimit = await resolveContextLimit(userId, settings);
   const { window, material } = buildInitialMaterial(chatId, settings);
 
   const assembled = assemblePrompt({
