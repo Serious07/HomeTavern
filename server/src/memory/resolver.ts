@@ -114,12 +114,25 @@ export function resolveEntityName(chatId: number, name: string, kind?: EntityKin
 
   const active = memoryEntities.list(chatId, { status: 'active', limit: ENTITY_SCAN_LIMIT });
 
-  const single = (matcher: (entity: MemoryEntity) => boolean, how: 'unique_prefix' | 'stem'): Resolution | null => {
+  const single = (
+    matcher: (entity: MemoryEntity) => boolean,
+    how: 'alias' | 'unique_prefix' | 'stem'
+  ): Resolution | null => {
     const found = active.filter(matcher);
     if (found.length === 1) return { status: 'resolved', entity: found[0], how, candidates: 1 };
     if (found.length > 1) return { status: 'ambiguous', candidates: rank(found, kind) };
     return null;
   };
+
+  // Точное совпадение по нормализованному алиасу среди всех активных: пул из
+  // byName отбирает алиасы через LIKE, а SQLite не сворачивает регистр для
+  // кириллицы (только ASCII) - запись с алиасом «Анастасия» не попадёт в пул
+  // кандидатов по запросу «анастасия», и шаг byAlias выше её не увидит.
+  // Скан in-memory: `active` уже загружен для шагов префикса/основы. Слитые
+  // записи не сканируются: их алиасы всосаны в цель слияния и уже есть в её
+  // списке.
+  const byAliasScan = single((entity) => entity.aliases.some((alias) => normalizeName(alias) === nameNorm), 'alias');
+  if (byAliasScan) return byAliasScan;
 
   const byFirstToken = single((entity) => tokenOf(entity.name_norm) === nameNorm, 'unique_prefix');
   if (byFirstToken) return byFirstToken;

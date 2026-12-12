@@ -122,6 +122,32 @@ test('разрешение не угадывает: два кандидата - 
   assert.equal(ambiguous.status === 'ambiguous' ? ambiguous.candidates.length : 0, 2);
 });
 
+test('разрешение по алиасу не зависит от регистра: кириллица не проскальзывает сквозь LIKE SQLite', () => {
+  const chatId = newChat();
+  memoryEntities.upsert({ chatId, kind: 'npc', name: 'Громилла', aliases: ['Анастасия'] });
+
+  // LIKE в SQLite сворачивает регистр только для ASCII: aliases LIKE
+  // '%анастасия%' не сматчит «Анастасия», запись не попадёт в пул byName,
+  // и шаг byAlias по пулу её не увидит - скан активных это добирает.
+  // (LIKE in SQLite case-folds ASCII only: aliases LIKE '%анастасия%' won't
+  // match "Анастасия", the record won't enter the byName pool - the active
+  // rescan picks it up.)
+  const resolved = resolveEntityName(chatId, 'анастасия');
+  assert.equal(resolved.status, 'resolved');
+  assert.equal(resolved.status === 'resolved' ? resolved.entity.name : null, 'Громилла');
+  assert.equal(resolved.status === 'resolved' ? resolved.how : null, 'alias');
+
+  // Двусмысленность по-прежнему не угадывается: две сущности с одним
+  // алиасом в разном регистре - ambiguous, а не «первый попавшийся».
+  // (Ambiguity is still not guessed: two entities with the same alias in
+  // different case - ambiguous, not "the first one found".)
+  const chatId2 = newChat();
+  memoryEntities.upsert({ chatId: chatId2, kind: 'npc', name: 'Альфа', aliases: ['Свидетель'] });
+  memoryEntities.upsert({ chatId: chatId2, kind: 'npc', name: 'Бета', aliases: ['СВИДЕТЕЛЬ'] });
+  const ambiguous = resolveEntityName(chatId2, 'свидетель');
+  assert.equal(ambiguous.status, 'ambiguous');
+});
+
 test('лента фактов: обновление state перекрывает, а не переписывает (§8.1.2)', () => {
   const chatId = newChat();
   const { entity } = memoryEntities.upsert({ chatId, kind: 'npc', name: 'Исольд' });
