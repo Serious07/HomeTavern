@@ -126,6 +126,7 @@ export class TranslationLibrary {
       endpoint: options?.endpoint || this.translator.endpoint,
       timeout: options?.timeout || this.translator.timeout,
       retries: options?.retries || this.translator.retries,
+      signal: options?.signal,
     };
 
     return await this.translator.translate(text, translationOptions);
@@ -163,6 +164,7 @@ export class TranslationLibrary {
       endpoint: options?.endpoint || this.translator.endpoint,
       timeout: options?.timeout || this.translator.timeout,
       retries: options?.retries || this.translator.retries,
+      signal: options?.signal,
     };
 
     yield* streamingTranslator.translateStream(text, translationOptions);

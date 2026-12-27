@@ -134,6 +134,7 @@ export async function* translateEditIncrementalStream(
   newText: string,
   sourceLang: string,
   targetLang: string,
+  signal?: AbortSignal,
 ): AsyncGenerator<TranslationStreamChunk, IncrementalOutcome, undefined> {
   const plan = planFor(userId, message, editedField, newText);
   const otherFromPairs = (p: SegmentPair) => (editedField === 'content' ? p.b : p.a);
@@ -141,7 +142,7 @@ export async function* translateEditIncrementalStream(
   if (!plan) {
     let fullText = '';
     let reportedFullText: string | undefined;
-    for await (const chunk of translateForUserStream(userId, newText, sourceLang, targetLang)) {
+    for await (const chunk of translateForUserStream(userId, newText, sourceLang, targetLang, signal)) {
       const c = chunk as any;
       if (c.isReasoning) {
         yield { reasoningToken: c.token };
@@ -187,7 +188,7 @@ export async function* translateEditIncrementalStream(
     yield { segmentCurrent: changedDone };
     let lineText = '';
     let reportedLineText: string | undefined;
-    for await (const chunk of translateForUserStream(userId, editedSide(pairs[idx]), sourceLang, targetLang)) {
+    for await (const chunk of translateForUserStream(userId, editedSide(pairs[idx]), sourceLang, targetLang, signal)) {
       const c = chunk as any;
       if (c.isReasoning) {
         yield { reasoningToken: c.token };

@@ -4,7 +4,6 @@ import { STORAGE_KEYS } from '../constants/storage';
 
 // Глобальный Map для отслеживания уже запущенных переводов (для внутреннего режима)
 const activeTranslations = new Map<string, AbortController>();
-const completedTranslations = new Set<string>();
 
 interface LLMTranslationModalProps {
   text: string;
@@ -231,9 +230,6 @@ const LLMTranslationModal: React.FC<LLMTranslationModalProps> = ({
     if (activeTranslations.has(translationKey)) {
       return;
     }
-    if (completedTranslations.has(translationKey)) {
-      return;
-    }
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -262,94 +258,106 @@ const LLMTranslationModal: React.FC<LLMTranslationModalProps> = ({
       }
     }, 3000);
 
-    fetch(`${apiBase}${endpoint || '/api/translate/stream'}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${localStorage.getItem(STORAGE_KEYS.TOKEN)}`,
-      },
-      body: JSON.stringify({ text, sourceLang, targetLang, ...(extraBody || {}) }),
-      signal: controller.signal,
-    })
-      .then((response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const reader = response.body?.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        if (!reader) throw new Error('No reader');
+    // StrictMode (dev) монтирует компонент дважды: effect → cleanup → effect
+    // выполняются синхронно в одном flush. Если стартовать fetch сразу, уходят
+    // ДВА запроса на /api/translate/stream: первый отменяется клиентом, но сервер
+    // всё равно его получает и дёргает LLM endpoint. Откладываем старт на
+    // микрозадачу — cleanup первого запуска выполнится до неё и погасит fetch
+    // через флаг cancelled, поэтому в сеть уйдёт ровно один запрос.
+    let cancelled = false;
 
-        const read = async () => {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-            for (const line of lines) {
-              if (!line.startsWith('data: ')) continue;
-              const dataStr = line.slice(6);
-              if (dataStr === '[DONE]') continue;
-              try {
-                const data = JSON.parse(dataStr);
-                if (data.done) {
-                  // Flush any remaining buffered content
-                  flushBuffer();
-                  setStatus('done');
-                  completedTranslations.add(translationKey);
-                  activeTranslations.delete(translationKey);
-                  isRegisteredRef.current = false;
-                  return;
+    queueMicrotask(() => {
+      if (cancelled || controller.signal.aborted) return;
+
+      fetch(`${apiBase}${endpoint || '/api/translate/stream'}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${localStorage.getItem(STORAGE_KEYS.TOKEN)}`,
+        },
+        body: JSON.stringify({ text, sourceLang, targetLang, ...(extraBody || {}) }),
+        signal: controller.signal,
+      })
+        .then((response) => {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const reader = response.body?.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          if (!reader) throw new Error('No reader');
+
+          const read = async () => {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split('\n');
+              buffer = lines.pop() || '';
+              for (const line of lines) {
+                if (!line.startsWith('data: ')) continue;
+                const dataStr = line.slice(6);
+                if (dataStr === '[DONE]') continue;
+                try {
+                  const data = JSON.parse(dataStr);
+                  if (data.done) {
+                    // Flush any remaining buffered content
+                    flushBuffer();
+                    setStatus('done');
+                    activeTranslations.delete(translationKey);
+                    isRegisteredRef.current = false;
+                    return;
+                  }
+                  // Reasoning токен (мысли модели) — накапливаем отдельно
+                  if (data.reasoningToken) {
+                    setHasReceivedToken(true);
+                    setIsThinking(false);
+                    setSegmentPending(false);
+                    clearTimeout(timeoutId);
+                    clearTimeout(thinkingId);
+                    setReasoningText((prev) => prev + data.reasoningToken);
+                  }
+                  // Прогресс инкрементального перевода изменённых абзацев
+                  if (typeof data.segmentTotal === 'number') {
+                    setSegmentProgress({ total: data.segmentTotal, current: 0 });
+                  }
+                  if (typeof data.segmentCurrent === 'number') {
+                    setHasReceivedToken(true);
+                    clearTimeout(timeoutId);
+                    clearTimeout(thinkingId);
+                    // Пауза до первых токенов абзаца показываем как печать абзаца
+                    setSegmentPending(true);
+                    setSegmentProgress((prev) => ({
+                      total: Math.max(prev?.total ?? 0, data.segmentCurrent),
+                      current: data.segmentCurrent,
+                    }));
+                  }
+                  if (data.token) {
+                    setHasReceivedToken(true);
+                    setIsThinking(false);
+                    setSegmentPending(false);
+                    clearTimeout(timeoutId);
+                    clearTimeout(thinkingId);
+                    // Process token through thinking filter
+                    processToken(data.token);
+                  }
+                } catch {
+                  // skip malformed json
                 }
-                // Reasoning токен (мысли модели) — накапливаем отдельно
-                if (data.reasoningToken) {
-                  setHasReceivedToken(true);
-                  setIsThinking(false);
-                  setSegmentPending(false);
-                  clearTimeout(timeoutId);
-                  clearTimeout(thinkingId);
-                  setReasoningText((prev) => prev + data.reasoningToken);
-                }
-                // Прогресс инкрементального перевода изменённых абзацев
-                if (typeof data.segmentTotal === 'number') {
-                  setSegmentProgress({ total: data.segmentTotal, current: 0 });
-                }
-                if (typeof data.segmentCurrent === 'number') {
-                  setHasReceivedToken(true);
-                  clearTimeout(timeoutId);
-                  clearTimeout(thinkingId);
-                  // Пауза до первых токенов абзаца показываем как печать абзаца
-                  setSegmentPending(true);
-                  setSegmentProgress((prev) => ({
-                    total: Math.max(prev?.total ?? 0, data.segmentCurrent),
-                    current: data.segmentCurrent,
-                  }));
-                }
-                if (data.token) {
-                  setHasReceivedToken(true);
-                  setIsThinking(false);
-                  setSegmentPending(false);
-                  clearTimeout(timeoutId);
-                  clearTimeout(thinkingId);
-                  // Process token through thinking filter
-                  processToken(data.token);
-                }
-              } catch {
-                // skip malformed json
               }
             }
-          }
-        };
-        read();
-      })
-      .catch((err) => {
-        if (err.name === 'AbortError') return;
-        clearTimeout(timeoutId);
-        clearTimeout(thinkingId);
-        setErrorMessage(err.message || 'Ошибка перевода');
-        setStatus('error');
-      });
+          };
+          read();
+        })
+        .catch((err) => {
+          if (err.name === 'AbortError' || cancelled) return;
+          clearTimeout(timeoutId);
+          clearTimeout(thinkingId);
+          setErrorMessage(err.message || 'Ошибка перевода');
+          setStatus('error');
+        });
+    });
 
     return () => {
+      cancelled = true;
       clearTimeout(timeoutId);
       clearTimeout(thinkingId);
       controller.abort();

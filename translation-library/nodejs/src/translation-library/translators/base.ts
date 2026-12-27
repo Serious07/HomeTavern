@@ -105,7 +105,10 @@ export abstract class BaseTranslator {
     try {
       return await requestFn();
     } catch (error) {
-      if (attempt < this.retries) {
+      // Отмена по сигналу — не сбой сети/сервера: повторная попытка сразу
+      // упадёт тем же абортом, поэтому не ретраим.
+      const isAbort = error instanceof Error && error.name === 'AbortError';
+      if (!isAbort && attempt < this.retries) {
         console.warn(
           `Translation request failed (attempt ${attempt}/${this.retries}), retrying...`
         );

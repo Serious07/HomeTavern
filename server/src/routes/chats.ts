@@ -160,6 +160,23 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
     const { settings: userSettings } = getTranslationService(userId);
     const translationEnabled = userSettings.enabled;
 
+    // 4. Создаём AbortController для возможности отмены генерации и переводов.
+    //    Регистрируется ДО перевода сообщения пользователя: дисконнект клиента
+    //    (закрытие/обновление вкладки, отмена в модалке перевода) должен обрывать
+    //    и предпроцессинг памяти (prepareMemoryTurn), и генерацию LLM, и переводы,
+    //    иначе токены тратятся впустую на стороне LLM endpoint.
+    const abortController = new AbortController();
+
+    // Сохраняю AbortController в LLMService для возможности отмены
+    llmService.setAbortController(chatId, abortController);
+
+    // Отмена по закрытию сокета
+    onClientClose = () => {
+      clientDisconnected = true;
+      abortController.abort();
+    };
+    req.on('close', onClientClose);
+
     let messageText: string;
     let messageInEnglish: string;
 
@@ -229,12 +246,13 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
           const userTranslationStream = llmTranslator.translateStream(cleanContent, {
             sourceLanguage: detectedLang,
             targetLanguage: 'en',
+            signal: abortController.signal,
           });
           
           let userTranslatedText = '';
           try {
             for await (const chunk of userTranslationStream) {
-              if (res.writableEnded) break;
+              if (clientDisconnected || res.writableEnded) break;
               
               const c = chunk as any;
               if (c.done && c.fullText !== undefined) {
@@ -255,7 +273,12 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
               sendSSEEvent(res, 'user_translation_done', { translatedText: userTranslatedText });
             }
           } catch (streamError) {
-            console.error('[ChatsRoute] User message translation stream error:', streamError);
+            if (clientDisconnected) {
+              console.log('[ChatsRoute] User message translation aborted: client disconnected');
+            } else {
+              console.error('[ChatsRoute] User message translation stream error:', streamError);
+            }
+            // Частичный перевод не сохраняем: оригинал остаётся в БД как есть
             userTranslatedText = originalContent;
             sendSSEEvent(res, 'user_translation_done', { translatedText: userTranslatedText });
           }
@@ -292,21 +315,10 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
       console.log('[ChatsRoute] Translation disabled, using original content for LLM:', messageText);
     }
 
-    // 4. Создаём AbortController для возможности отмены генерации
-     const abortController = new AbortController();
-     
-     // Сохраняю AbortController в LLMService для возможности отмены
-     llmService.setAbortController(chatId, abortController);
+    // 4. (AbortController и обработка дисконнекта клиента перенесены выше — до
+    //     перевода пользовательского сообщения, чтобы отмена обрывала и перевод)
 
-     // Отмена по закрытию сокета: обновление или закрытие вкладки обрывают и
-     // предпроцессинг памяти (prepareMemoryTurn), и саму генерацию LLM.
-     onClientClose = () => {
-       clientDisconnected = true;
-       abortController.abort();
-     };
-     req.on('close', onClientClose);
-     
-     // 4.5. Фильтруем последнее сообщение пользователя из истории, чтобы избежать дублирования
+    // 4.5. Фильтруем последнее сообщение пользователя из истории, чтобы избежать дублирования
      // т.к. currentMessage (messageInEnglish) будет добавлен отдельно в formatMessagesForQwen
      const allUserMessages = chat.messages.filter((m: any) => m.role === 'user');
      let filteredHistory: any[] = chat.messages;
@@ -420,6 +432,15 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
           sendSSEEvent(res, 'repetition_warning', chunk.meta ?? {});
         }
       }
+    } catch (streamError) {
+      // Дисконнект клиента абортит генерацию: пустая заготовка ассистента в
+      // истории не нужна (тот же контракт, что и у проверки normal-выхода ниже)
+      if (clientDisconnected) {
+        console.log(`[ChatsRoute] Generation aborted for chat ${chatId} (client disconnected); removing empty assistant message`);
+        messageRepository.deleteMessage(tempMessage.id);
+        return;
+      }
+      throw streamError;
     } finally {
       clearInterval(keepAliveInterval);
     }
@@ -531,11 +552,12 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
           const translationStream = llmTranslator.translateStream(cleanContent, {
             sourceLanguage: responseLang,
             targetLanguage: userSettings.displayLang,
+            signal: abortController.signal,
           });
           
           try {
             for await (const chunk of translationStream) {
-              if (res.writableEnded) break;
+              if (clientDisconnected || res.writableEnded) break;
               
               const c = chunk as any;
               if (c.done && c.fullText !== undefined) {
@@ -556,7 +578,13 @@ router.get('/:chatId/stream', async (req: AuthenticatedRequest, res: Response) =
               sendSSEEvent(res, 'translation_done', { translatedText });
             }
           } catch (streamError) {
-            console.error('[ChatsRoute] Translation stream error:', streamError);
+            if (clientDisconnected) {
+              console.log('[ChatsRoute] Assistant translation aborted: client disconnected');
+            } else {
+              console.error('[ChatsRoute] Translation stream error:', streamError);
+            }
+            // translatedText === fullContent → translated_content не сохранится,
+            // но сам сгенерированный контент сохранится как обычно
             translatedText = fullContent;
             sendSSEEvent(res, 'translation_done', { translatedText });
           }

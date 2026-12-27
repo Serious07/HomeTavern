@@ -220,6 +220,17 @@ router.put('/settings', authenticate, (req: AuthenticatedRequest, res: Response)
  * Response: SSE stream with tokens
  */
 router.post('/stream', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  // Отмена по дисконнекту клиента: как только fetch перевода аборнут (модалка
+  // закрыта или сработал таймаут), рвём запрос к LLM endpoint — иначе модель
+  // продолжит генерировать токены и они будут тратиться впустую.
+  const abortController = new AbortController();
+  let clientDisconnected = false;
+  const onClientClose = () => {
+    clientDisconnected = true;
+    abortController.abort();
+  };
+  req.on('close', onClientClose);
+
   try {
     const userId = req.user!.userId;
     const { text, targetLang, sourceLang } = req.body;
@@ -313,6 +324,7 @@ router.post('/stream', authenticate, async (req: AuthenticatedRequest, res: Resp
     const stream = llmTranslator.translateStream(text, {
       sourceLanguage: srcLang,
       targetLanguage: targetLang,
+      signal: abortController.signal,
     });
 
     // Keep-alive таймер: отправляет SSE комментарии каждую секунду
@@ -328,7 +340,7 @@ router.post('/stream', authenticate, async (req: AuthenticatedRequest, res: Resp
 
     try {
       for await (const chunk of stream) {
-        if (res.writableEnded) break; // Client disconnected
+        if (clientDisconnected || res.writableEnded) break; // Client disconnected
 
         const c = chunk as any;
         if (c.done && c.fullText !== undefined) {
@@ -348,16 +360,22 @@ router.post('/stream', authenticate, async (req: AuthenticatedRequest, res: Resp
       }
 
       // If stream ended without done signal, send it
-      if (!res.writableEnded) {
+      if (!clientDisconnected && !res.writableEnded) {
         res.write(`data: ${JSON.stringify({ done: true, fullText })}\n\n`);
         res.end();
       }
     } catch (streamError) {
-      if (!res.writableEnded) {
+      if (!clientDisconnected && !res.writableEnded) {
         res.write(`data: ${JSON.stringify({ error: 'Streaming failed', fullText })}\n\n`);
         res.end();
       }
-      console.error('[TranslateRoute] Stream error:', streamError);
+      if (abortController.signal.aborted) {
+        // Штатная отмена: клиент закрыл модалку перевода, генерация на стороне
+        // LLM endpoint остановлена обрывом соединения
+        console.log('[TranslateRoute] Translation aborted: client disconnected');
+      } else {
+        console.error('[TranslateRoute] Stream error:', streamError);
+      }
     } finally {
       clearInterval(keepAliveTimer);
     }
@@ -369,6 +387,8 @@ router.post('/stream', authenticate, async (req: AuthenticatedRequest, res: Resp
         message: 'An error occurred during streaming translation',
       });
     }
+  } finally {
+    req.removeListener('close', onClientClose);
   }
 });
 

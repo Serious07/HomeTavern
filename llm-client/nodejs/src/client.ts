@@ -70,6 +70,23 @@ export class LLMClient {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
+        // Внешний сигнал (отмена вызывающей стороной — например, дисконнект
+        // клиента во время стриминга) должен прерывать запрос наравне с
+        // таймаутом. Комбинируем через AbortSignal.any (Node >= 20.3): через
+        // listener-подписку это сделать нельзя, потому что стриминг продолжается
+        // минуты после получения headers, и аборт посреди стрима обязан
+        // уничтожать соединение с endpoint (иначе модель жжёт токены впустую).
+        let requestSignal: AbortSignal;
+        if (!options.signal) {
+            requestSignal = controller.signal;
+        } else if (typeof (AbortSignal as any).any === 'function') {
+            requestSignal = (AbortSignal as any).any([controller.signal, options.signal]);
+        } else {
+            // Фоллбэк для старых Node: внешний сигнал напрямую; транспортные
+            // таймауты undici (headersTimeout/bodyTimeout) остаются активными
+            requestSignal = options.signal;
+        }
+
         try {
             // Используем undici.request напрямую для полного контроля таймаутов
             const urlObj = new URL(urlString);
@@ -77,7 +94,8 @@ export class LLMClient {
                 method,
                 headers,
                 body: body ? JSON.stringify(body) : undefined,
-                signal: options.signal ?? controller.signal,
+                // Сигнал, объединяющий внутренний таймаут и внешнюю отмену
+                signal: requestSignal,
                 dispatcher: httpAgent,
                 // Критически важные таймауты:
                 headersTimeout: 1800000,   // 30 минут на получение заголовков (prefill!)
@@ -114,6 +132,13 @@ export class LLMClient {
         } catch (error) {
             clearTimeout(timeoutId);
             
+            // Отмена внешним сигналом (клиент отключился) — это не таймаут:
+            // пробрасываем AbortError как есть, чтобы retry-логика сервера
+            // (isRetryableError) отличала отмену от истёкшего таймаута.
+            if (options.signal?.aborted) {
+                throw error;
+            }
+
             if (error instanceof Error) {
                 if (error.name === 'AbortError') {
                     throw new TimeoutError(`Request timeout after ${this.timeout}ms`);

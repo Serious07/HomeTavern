@@ -159,7 +159,7 @@ export class LlmTranslator extends BaseTranslator {
 
         console.log(`[LlmTranslator.translate] reasoning: ${this.reasoning}, reasoning_effort: ${this.reasoning ? this.reasoningEffort : 'не отправляется'}, chat_template_kwargs: ${JSON.stringify({ enable_thinking: this.reasoning })}`);
         
-        const result = await client.chatCompletionsCreate(requestParams);
+        const result = await client.chatCompletionsCreate(requestParams, { signal: options.signal });
 
         const completion = result as any;
         const message = completion.choices?.[0]?.message as any;
@@ -242,7 +242,7 @@ export class LlmTranslator extends BaseTranslator {
 
       console.log(`[LlmTranslator.translateStream] reasoning: ${this.reasoning}, reasoning_effort: ${this.reasoning ? this.reasoningEffort : 'не отправляется'}, chat_template_kwargs: ${JSON.stringify({ enable_thinking: this.reasoning })}`);
       
-      const result = await client.chatCompletionsCreate(requestParams);
+      const result = await client.chatCompletionsCreate(requestParams, { signal: options.signal });
 
       const stream = result as AsyncIterable<any>;
       let reasoningTokenCount = 0;

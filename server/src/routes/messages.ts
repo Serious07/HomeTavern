@@ -456,6 +456,16 @@ router.post('/chats/:chatId/messages/:id/translate-incremental', async (req: Aut
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
 
+    // Отмена по дисконнекту клиента: рвём запрос к LLM endpoint, иначе модель
+    // продолжит генерировать токены впустую после закрытия модалки перевода.
+    const abortController = new AbortController();
+    let clientDisconnected = false;
+    const onClientClose = () => {
+      clientDisconnected = true;
+      abortController.abort();
+    };
+    req.on('close', onClientClose);
+
     let lastActivity = Date.now();
     keepAliveTimer = setInterval(() => {
       if (!res.writableEnded && Date.now() - lastActivity > 5000) {
@@ -463,18 +473,31 @@ router.post('/chats/:chatId/messages/:id/translate-incremental', async (req: Aut
       }
     }, 1000);
 
-    const stream = translateEditIncrementalStream(userId, message, field, text, srcLang, tgtLang);
+    const stream = translateEditIncrementalStream(userId, message, field, text, srcLang, tgtLang, abortController.signal);
 
     let outcome: IncrementalOutcome | undefined;
-    for (;;) {
-      const step = await stream.next();
-      if (step.done) {
-        outcome = step.value;
-        break;
+    try {
+      for (;;) {
+        const step = await stream.next();
+        if (step.done) {
+          outcome = step.value;
+          break;
+        }
+        if (clientDisconnected || res.writableEnded) break; // Клиент отключился - не сохраняем частичный перевод
+        lastActivity = Date.now();
+        res.write(`data: ${JSON.stringify(step.value)}\n\n`);
       }
-      if (res.writableEnded) break; // Клиент отключился - не сохраняем частичный перевод
-      lastActivity = Date.now();
-      res.write(`data: ${JSON.stringify(step.value)}\n\n`);
+    } catch (streamError) {
+      // Аборт из-за дисконнекта клиента — штатная ситуация, не ошибка перевода
+      if (!clientDisconnected && !abortController.signal.aborted) throw streamError;
+    } finally {
+      req.removeListener('close', onClientClose);
+      if (!outcome) {
+        // Закрываем генератор, чтобы освободить цепочку внутренних стримов
+        // (при for-await это произошло бы автоматически, здесь — вручную;
+        // значение неважно, генератор просто завершается)
+        await stream.return(undefined as any).catch(() => { /* генератор уже завершён */ });
+      }
     }
 
     if (!outcome) {

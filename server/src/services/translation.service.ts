@@ -396,6 +396,7 @@ export async function* translateForUserStream(
   text: string,
   sourceLang: string,
   targetLang: string,
+  signal?: AbortSignal,
 ): AsyncGenerator<{ token: string; done?: boolean; fullText?: string; isReasoning?: boolean }, void, undefined> {
   if (!text || !text.trim()) {
     return;
@@ -428,6 +429,7 @@ export async function* translateForUserStream(
       // Use LLM streaming translation
       yield* (library as any).translateStream(processedText, targetLang, {
         sourceLanguage: sourceLang,
+        signal,
       });
     } else {
       // Non-LLM providers: translate normally and yield full result
@@ -438,6 +440,11 @@ export async function* translateForUserStream(
       yield { token: translatedText, done: true, fullText: translatedText };
     }
   } catch (error) {
+    // При отмене (клиент оборвал соединение) не подменяем перевод оригиналом:
+    // пробрасываем ошибку, чтобы роут прервал стрим и не сохранял частичный результат.
+    if (signal?.aborted) {
+      throw error;
+    }
     console.error(`[TranslationService] translateForUserStream (${sourceLang}->${targetLang}) ERROR:`, error);
     yield { token: processedText, done: true, fullText: processedText };
   }
